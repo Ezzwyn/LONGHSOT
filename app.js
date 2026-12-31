@@ -1590,6 +1590,18 @@
       shortcutFrom: opts.shortcutFrom || null,
       aiVerified: Boolean(opts.aiVerified),
     });
+
+    if (state.mpActive && window.LONGSHOT_MP && window.LONGSHOT_MP.onLocalResult) {
+      els.btnNext.classList.add("hidden");
+      window.LONGSHOT_MP.onLocalResult({
+        mode: "hit",
+        tier: match.tier,
+        display: match.display,
+        distance: match.distance,
+      });
+    } else {
+      els.btnNext.classList.remove("hidden");
+    }
   }
 
   const PROMPT_SHORTHAND_AFFINITIES = [
@@ -1841,6 +1853,12 @@
     });
 
     presentResult({ mode: "skip", tier: null, distance: 0, matchedDisplay: "", rawInput: "" });
+    if (state.mpActive && window.LONGSHOT_MP && window.LONGSHOT_MP.onLocalResult) {
+      els.btnNext.classList.add("hidden");
+      window.LONGSHOT_MP.onLocalResult({ mode: "skip", tier: null, display: "", distance: 0 });
+    } else {
+      els.btnNext.classList.remove("hidden");
+    }
   }
 
   function handleTimeUp() {
@@ -1865,6 +1883,13 @@
     els.btnSkip.disabled = true;
     els.questionBox.classList.add("hidden");
     els.timeoutToast.classList.remove("hidden");
+
+    if (state.mpActive && window.LONGSHOT_MP && window.LONGSHOT_MP.onLocalResult) {
+      els.btnNext.classList.add("hidden");
+      window.setTimeout(() => els.timeoutToast.classList.add("hidden"), 950);
+      window.LONGSHOT_MP.onLocalResult({ mode: "timeout", tier: null, display: "", distance: 0 });
+      return;
+    }
 
     window.setTimeout(async () => {
       els.timeoutToast.classList.add("hidden");
@@ -2355,6 +2380,8 @@
     updateStartGate();
     applySkyStage(0);
     if (state.engine) state.engine.resetAll();
+    state.mpActive = false;
+    if (els.btnNext) els.btnNext.classList.remove("hidden");
     document.body.classList.remove("has-combo");
     document.body.style.removeProperty("--biome-tint");
     showScreen(els.screenStart);
@@ -2512,6 +2539,123 @@
       btn.addEventListener("click", () => setTimerSec(btn.dataset.timer));
     });
   }
+
+  // Expose clean bridge for multiplayer.js (zero duplication of trivia/canvas/audio logic!)
+  window.LONGSHOT_MP_BRIDGE = {
+    getProfile() {
+      return {
+        name: state.playerName || "Archer",
+        avatar: state.selectedAvatar || "ranger",
+        streak: state.selectedStreak || "fire",
+      };
+    },
+    getTierLabel(tierKey) {
+      const info = TIER_MAP.get(tierKey);
+      return info ? info.label : "";
+    },
+    formatMeters,
+    buildMiniArrowSvg,
+    async pickQuestionIds(theme, difficulty, count) {
+      const wantTheme = theme || "General Knowledge";
+      if (wantTheme === MIXED_THEME) {
+        await Promise.all(state.themes.map((t) => ensureThemeLoaded(t)));
+      } else {
+        await ensureThemeLoaded(wantTheme);
+      }
+      const source = wantTheme === MIXED_THEME
+        ? state.allQuestions
+        : (state.questionsByTheme.get(wantTheme) || []);
+      let pool = source.filter((q) => q.difficulty === difficulty);
+      if (pool.length < count) pool = [...source];
+      const shuffled = [...pool];
+      for (let i = shuffled.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      return shuffled.slice(0, Math.min(count, shuffled.length)).map((q) => q.id);
+    },
+    async startMultiplayerRound({ theme, difficulty, timerSec, questionIds, qIndex, totalScore }) {
+      const wantTheme = theme || "General Knowledge";
+      if (wantTheme === MIXED_THEME) {
+        await Promise.all(state.themes.map((t) => ensureThemeLoaded(t)));
+      } else {
+        await ensureThemeLoaded(wantTheme);
+      }
+      const source = wantTheme === MIXED_THEME
+        ? state.allQuestions
+        : (state.questionsByTheme.get(wantTheme) || []);
+      const byId = new Map(source.map((q) => [q.id, q]));
+      const roundQs = (questionIds || []).map((id) => byId.get(id)).filter(Boolean);
+      if (!roundQs.length) throw new Error("Could not load room questions.");
+
+      state.mpActive = true;
+      state.selectedTheme = wantTheme;
+      state.selectedDifficulty = difficulty || "easy";
+      state.timerSec = Math.max(10, Math.min(60, Number(timerSec) || 25));
+      state.roundQuestions = roundQs;
+      state.currentIndex = Math.max(0, Math.min(roundQs.length - 1, Number(qIndex) || 0));
+      state.totalDistance = Number(totalScore) || 0;
+      state.roundLog = [];
+      state.comboCount = 0;
+      state.awaitingNext = false;
+      state.isAnimatingShot = false;
+      state.isAdvancingTimeout = false;
+
+      els.hudTheme.textContent = `${wantTheme} · ${capitalize(state.selectedDifficulty)}`;
+      if (window.LONGSHOT_SFX) {
+        window.LONGSHOT_SFX.setSkyDepth(state.totalDistance);
+        window.LONGSHOT_SFX.setMusicTheme(wantTheme);
+      }
+      if (state.engine) {
+        state.engine.setStreak(state.selectedStreak);
+        if (state.engine.setAvatar) state.engine.setAvatar(state.selectedAvatar);
+        state.engine.resetAll();
+        if (state.engine.setQuiver) state.engine.setQuiver(roundQs.length - state.currentIndex, roundQs.length);
+      }
+      updateMeter();
+      renderCurrentQuestion();
+      if (els.btnNext) els.btnNext.classList.add("hidden");
+      showScreen(els.screenPlay);
+      els.answerInput.focus();
+    },
+    async syncMultiplayerQuestion({ qIndex, totalScore }) {
+      if (!state.mpActive) return;
+      state.totalDistance = Number(totalScore) || state.totalDistance;
+      state.currentIndex = Math.max(0, Math.min(state.roundQuestions.length - 1, Number(qIndex) || 0));
+      state.awaitingNext = false;
+      state.isAdvancingTimeout = false;
+      els.resultPanel.classList.add("hidden");
+      els.timeoutToast.classList.add("hidden");
+      if (state.engine && state.engine.relocateArcher) {
+        state.isAnimatingShot = true;
+        await state.engine.relocateArcher();
+        state.isAnimatingShot = false;
+      }
+      if (state.engine && state.engine.setQuiver) {
+        state.engine.setQuiver(state.roundQuestions.length - state.currentIndex, state.roundQuestions.length);
+      }
+      updateMeter();
+      renderCurrentQuestion();
+      if (els.btnNext) els.btnNext.classList.add("hidden");
+      els.answerInput.focus();
+    },
+    setPlayerTotal(total) {
+      state.totalDistance = Number(total) || 0;
+      updateMeter();
+    },
+    getCurrentPrompt() {
+      const q = state.roundQuestions[state.currentIndex];
+      return q ? q.prompt : "";
+    },
+    exitMultiplayerToMenu() {
+      state.mpActive = false;
+      stopTimer();
+      returnToStart();
+    },
+    getReady() {
+      return state.themes.length > 0;
+    },
+  };
 
   // Init
   state.bestScores = loadBestScores();
