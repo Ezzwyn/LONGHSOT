@@ -513,7 +513,7 @@
           <div class="mp-rule-choice" role="radiogroup" aria-label="Answer referee mode">
             <span class="mp-rule-label">Answer Referee:</span>
             <div class="mp-rule-pills">
-              <button type="button" class="mp-ai-btn is-active" data-ai="ai-first">AI Referee (Recommended)</button>
+              <button type="button" class="mp-ai-btn is-active" data-ai="ai-first">Offline + AI Rescue</button>
               <button type="button" class="mp-ai-btn" data-ai="offline">Offline List Only</button>
             </div>
           </div>
@@ -522,8 +522,8 @@
 
         <div id="mp-pane-join" class="mp-pane hidden">
           <label class="mp-field">
-            <span>Enter 6-letter Room Code</span>
-            <input id="mp-join-code" type="text" class="answer-input mp-code-input" maxlength="6" placeholder="e.g. K7B4MP" autocomplete="off" autocapitalize="characters" />
+            <span>Enter 6-digit Room Code</span>
+            <input id="mp-join-code" type="text" inputmode="numeric" pattern="[0-9]*" class="answer-input mp-code-input" maxlength="6" placeholder="e.g. 482915" autocomplete="off" />
           </label>
           <button id="btn-mp-join" type="button" class="btn btn-primary btn-lg mp-full-btn">Join Room</button>
         </div>

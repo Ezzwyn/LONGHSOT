@@ -104,7 +104,7 @@
     return rule === "split" ? "Split points" : "Equal points";
   }
   function aiText(aiMode) {
-    return aiMode === "offline" ? "Offline list" : "AI Referee";
+    return aiMode === "offline" ? "Offline list" : "Offline + AI";
   }
   function switchTab(which) {
     const isCreate = which === "create";
@@ -209,8 +209,9 @@
     els.btnStart.classList.toggle("hidden", !isHost);
     els.waitHost.classList.toggle("hidden", isHost);
 
-    // Preload compact question list while waiting in lobby so Start is instantaneous!
+    // Preload compact question list AND selected theme's offline answers silently in lobby!
     if (bridge() && bridge().preloadLite) bridge().preloadLite();
+    if (bridge() && bridge().preloadTheme) bridge().preloadTheme(s.theme);
   }
 
   function updateHudBar(room) {
@@ -451,8 +452,8 @@
 
   async function joinRoom() {
     setBanner("Entering room…");
-    const code = (els.joinCode.value || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-    if (code.length < 4) { setBanner("Please enter a valid 6-letter room code."); return; }
+    const code = (els.joinCode.value || "").replace(/[^0-9]/g, "").slice(0, 6);
+    if (code.length !== 6) { setBanner("Please enter a valid 6-digit room code."); return; }
     const prof = bridge() ? bridge().getProfile() : { name: "Archer", avatar: "ranger", streak: "fire" };
     els.btnJoin.disabled = true;
     try {
@@ -588,6 +589,12 @@
     els.aiBtns.forEach((x) => x.classList.toggle("is-active", x === b));
   }));
   els.lobbyRuleBtns.forEach((b) => b.addEventListener("click", () => updateLobbyDupRule(b.dataset.dup)));
+  if (els.joinCode) {
+    els.joinCode.addEventListener("input", () => {
+      const digits = els.joinCode.value.replace(/[^0-9]/g, "").slice(0, 6);
+      if (els.joinCode.value !== digits) els.joinCode.value = digits;
+    });
+  }
   if (els.btnCreate) els.btnCreate.addEventListener("click", createRoom);
   if (els.btnJoin) els.btnJoin.addEventListener("click", joinRoom);
   if (els.btnStart) els.btnStart.addEventListener("click", () => startMatch(false));
@@ -615,7 +622,7 @@
   // Auto-open Join tab if link contains ?room=CODE
   const params = new URLSearchParams(window.location.search);
   const inviteCode = params.get("room");
-  if (inviteCode && /^[A-Za-z0-9]{4,6}$/.test(inviteCode)) {
+  if (inviteCode && /^\d{6}$/.test(inviteCode)) {
     window.setTimeout(() => openModal("join", inviteCode), 450);
   }
 })();

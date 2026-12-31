@@ -298,7 +298,9 @@
     seenByTheme: {},            // { [themeName]: [permanentId, ...] }
     aiCache: {},                // { "qId::normAns": verdict }
     aiAvailable: null,          // null=unknown, true/false after probe
-    aiFirst: true,              // AI-First Referee ON by default (Gemini + permanent shared cache!)
+    aiFirst: false,             // Offline-First + AI Rescue Mode for every unlisted answer!
+    aiPauseStartedMs: 0,
+    aiPausedTotalMs: 0,
     liteQuestions: null,        // Compact 125 KB index for ALL 686 questions
     liteById: new Map(),
     liteByTheme: new Map(),
@@ -1306,9 +1308,30 @@
   function stopTimer() {
     state.timerActive = false;
     state.timerPausedForAi = false;
+    state.aiPauseStartedMs = 0;
     if (state.timerRaf !== null) {
       cancelAnimationFrame(state.timerRaf);
       state.timerRaf = null;
+    }
+  }
+
+  function pauseTimerForAi() {
+    if (!state.timerPausedForAi) {
+      state.timerPausedForAi = true;
+      state.aiPauseStartedMs = Date.now();
+    }
+  }
+
+  function resumeTimerFromAi() {
+    if (state.timerPausedForAi) {
+      if (state.aiPauseStartedMs > 0) {
+        const pausedDelta = Math.max(0, Date.now() - state.aiPauseStartedMs);
+        state.aiPausedTotalMs += pausedDelta;
+        state.aiPauseStartedMs = 0;
+      }
+      state.timerPausedForAi = false;
+      state.timerLastTickMs = performance.now();
+      updateTimerUI();
     }
   }
 
@@ -1335,7 +1358,7 @@
     const prevSec = Math.ceil(state.timerRemainingMs / 1000);
     if (state.mpActive && state.mpRoundEndsAt > 0) {
       const serverEst = Date.now() + state.mpClockOffsetMs;
-      state.timerRemainingMs = Math.max(0, state.mpRoundEndsAt - serverEst);
+      state.timerRemainingMs = Math.max(0, (state.mpRoundEndsAt + state.aiPausedTotalMs) - serverEst);
     } else {
       const dt = Math.min(now - state.timerLastTickMs, 250);
       state.timerRemainingMs = Math.max(0, state.timerRemainingMs - dt);
@@ -1358,6 +1381,8 @@
 
   function startTimer() {
     stopTimer();
+    state.aiPausedTotalMs = 0;
+    state.aiPauseStartedMs = 0;
     state.timerRemainingMs = state.timerSec * 1000;
     state.timerActive = true;
     state.timerLastTickMs = performance.now();
@@ -1495,23 +1520,14 @@
   async function startGame(skipResetPrompt = false) {
     if (!state.selectedTheme || !state.selectedDifficulty) return;
 
-    const wantLite = state.aiFirst && state.aiAvailable !== false;
     try {
       els.btnStart.disabled = true;
-      if (wantLite) {
-        await ensureLiteLoaded();
-      } else {
-        await ensureThemeLoaded(state.selectedTheme);
-      }
+      await ensureThemeLoaded(state.selectedTheme);
     } catch (err) {
-      try {
-        await ensureThemeLoaded(state.selectedTheme);
-      } catch (err2) {
-        els.btnStart.disabled = false;
-        els.startPromptHint.textContent = `Could not load ${state.selectedTheme} (${err2.message || err.message}).`;
-        els.startPromptHint.classList.remove("hidden");
-        return;
-      }
+      els.btnStart.disabled = false;
+      els.startPromptHint.textContent = `Could not load ${state.selectedTheme} (${err.message}).`;
+      els.startPromptHint.classList.remove("hidden");
+      return;
     }
     els.btnStart.disabled = false;
 
@@ -1527,7 +1543,7 @@
       state.selectedTheme,
       state.selectedDifficulty,
       state.questionCount,
-      wantLite && Boolean(state.liteQuestions)
+      false
     );
     if (chosen.length === 0) return;
 
@@ -1540,6 +1556,8 @@
     state.isAdvancingTimeout = false;
     state.isCheckingAi = false;
     state.timerPausedForAi = false;
+    state.aiPausedTotalMs = 0;
+    state.aiPauseStartedMs = 0;
     state.mpActive = false;
     state.mpHasSubmittedCurrent = false;
     stopMpSyncCountdown();
@@ -1570,6 +1588,8 @@
     state.isAdvancingTimeout = false;
     state.isCheckingAi = false;
     state.timerPausedForAi = false;
+    state.aiPausedTotalMs = 0;
+    state.aiPauseStartedMs = 0;
     state.mpHasSubmittedCurrent = false;
     clearFeedback();
     clearSuggestion();
@@ -1868,11 +1888,26 @@
     }
 
     let q = state.roundQuestions[state.currentIndex];
-    const useAiFirst = state.mpActive
+    const allowAiRescue = state.mpActive
       ? (state.mpAiMode !== "offline" && state.aiAvailable !== false)
-      : (state.aiFirst && state.aiAvailable !== false);
+      : (state.aiAvailable !== false);
 
-    // 0. Permanent client-side memory of previously verified Gemini answers (0 ms, never asks Gemini twice!)
+    // 1. Check OFFLINE local data FIRST (0 ms!).
+    //    If this question came from the fast-load lite index, load the full offline list now.
+    if (q.isLite) {
+      showCheckingFeedback("Checking answer…");
+      q = await ensureOfflineDataForQuestion(q);
+      clearFeedback();
+    }
+
+    // 1a. Exact match (canonical answers, aliases, plurals, spelling variants)
+    const exactMatch = q.lookup.get(normalized);
+    if (exactMatch) {
+      await fireAcceptedShot(exactMatch, raw, null);
+      return;
+    }
+
+    // 1b. Permanent client-side memory of previously verified Gemini answers (0 ms, never asks Gemini twice!)
     const cachedAi = state.aiCache[`${q.id}::${normalized}`];
     if (cachedAi && cachedAi.accepted) {
       const cTier = (cachedAi.tier && TIER_MAP.has(cachedAi.tier)) ? cachedAi.tier : "ridge";
@@ -1885,99 +1920,22 @@
       );
       return;
     }
-    if (cachedAi && cachedAi.accepted === false) {
-      logMissedAnswer(q, raw);
-      clearSuggestion();
-      showInlineFeedback(cachedAi.reason || "Incorrect — try another answer, or Skip.");
-      els.answerInput.focus();
-      return;
-    }
 
-    // 1. AI-FIRST REFEREE MODE (default ON for every question!):
-    //    Checks shared Upstash Redis (~60 ms) -> Gemini (~0.6-1.5 s) -> saved forever!
-    //    Pauses the player's timer while Gemini thinks so no second is lost!
-    if (useAiFirst && normalized.length >= 2) {
-      state.isCheckingAi = true;
-      state.timerPausedForAi = true;
-      els.btnShoot.disabled = true;
-      els.btnShoot.textContent = "Checking…";
-      showCheckingFeedback("Checking with AI referee…");
-      const verdict = await queryAiReferee(q, raw);
-      const stale = state.awaitingNext
-        || state.isAnimatingShot
-        || state.isAdvancingTimeout
-        || !state.roundQuestions[state.currentIndex]
-        || state.roundQuestions[state.currentIndex].id !== q.id;
-      state.isCheckingAi = false;
-      state.timerPausedForAi = false;
-      if (stale) return;
-      els.btnShoot.disabled = false;
-      els.btnShoot.textContent = "Launch";
-      if (verdict && verdict.accepted) {
-        clearFeedback();
-        const vTier = (verdict.tier && TIER_MAP.has(verdict.tier)) ? verdict.tier : "ridge";
-        const vDist = TIER_MAP.get(vTier).distance;
-        await fireAcceptedShot(
-          { display: verdict.canonicalName || raw.trim(), tier: vTier, distance: vDist },
-          raw,
-          null,
-          { aiVerified: true }
-        );
-        return;
-      }
-      if (verdict && verdict.transient) {
-        // AI hiccup / timeout: try offline fallback list if available before showing retry error
-        if (q.isLite) {
-          q = await ensureOfflineDataForQuestion(q);
-          const fallbackExact = q.lookup.get(normalized);
-          if (fallbackExact) {
-            clearFeedback();
-            await fireAcceptedShot(fallbackExact, raw, null);
-            return;
-          }
-        }
-        clearSuggestion();
-        showInlineFeedback(verdict.reason || "AI check timed out — please try again.");
-        els.answerInput.focus();
-        return;
-      }
-      if (verdict && verdict.accepted === false && verdict.reason) {
-        logMissedAnswer(q, raw);
-        clearSuggestion();
-        showInlineFeedback(verdict.reason);
-        els.answerInput.focus();
-        return;
-      }
-      clearFeedback();
-    }
-
-    // 2. Offline fallback (used automatically if Offline mode selected, or if Gemini is unconfigured)
-    if (q.isLite) {
-      q = await ensureOfflineDataForQuestion(q);
-    }
-
-    // Exact match (canonical answers, aliases, plurals, spelling variants)
-    const exactMatch = q.lookup.get(normalized);
-    if (exactMatch) {
-      await fireAcceptedShot(exactMatch, raw, null);
-      return;
-    }
-
-    // Per-question shorthand shortcut (e.g. "soprano" -> "Soprano saxophone" ONLY on gk-0001!)
+    // 1c. Per-question shorthand shortcut (e.g. "soprano" -> "Soprano saxophone" ONLY on gk-0001!)
     const shortcutMatch = q.shortcuts ? q.shortcuts.get(normalized) : null;
     if (shortcutMatch) {
       await fireAcceptedShot(shortcutMatch, raw, null, { shortcutFrom: raw.trim() });
       return;
     }
 
-    // Natural shorthand implied by the prompt (e.g. "hubble" -> "Hubble Space Telescope")
+    // 1d. Natural shorthand implied by the prompt (e.g. "hubble" -> "Hubble Space Telescope")
     const impliedMatch = findPromptImpliedMatch(normalized, q);
     if (impliedMatch) {
       await fireAcceptedShot(impliedMatch, raw, null, { shortcutFrom: raw.trim() });
       return;
     }
 
-    // Pressing Enter a second time while a suggestion is active accepts & shoots it
+    // 1e. Pressing Enter a second time while a suggestion is active accepts & shoots it
     const alreadyOfferedSame = state.pendingSuggestion && normalizeText(state.pendingSuggestion.rawInput) === normalized;
     if (alreadyOfferedSame) {
       const { item, rawInput } = state.pendingSuggestion;
@@ -1986,7 +1944,7 @@
       return;
     }
 
-    // Safe fuzzy typo match (never turns one real answer into another!)
+    // 1f. Safe fuzzy typo match (never turns one real answer into another!)
     const typo = findTypoMatch(raw, q);
     if (typo) {
       if (typo.autoFix) {
@@ -2000,13 +1958,22 @@
       return;
     }
 
-    // Secondary AI check if we weren't in AI-First mode
-    if (!useAiFirst && state.mpAiMode !== "offline" && state.aiAvailable !== false && normalized.length >= 2) {
+    // 2. AI RESCUE MODE: not found offline -> send EVERY unlisted answer to Gemini AI Referee!
+    //    Checks shared Upstash Redis (~60 ms) -> Gemini (~0.6-1.5 s) -> saved forever!
+    //    Pauses timer AND credits the exact paused duration back so ZERO seconds are lost!
+    if (cachedAi && cachedAi.accepted === false) {
+      logMissedAnswer(q, raw);
+      clearSuggestion();
+      showInlineFeedback(cachedAi.reason || "Incorrect — try another answer, or Skip.");
+      els.answerInput.focus();
+      return;
+    }
+    if (allowAiRescue && normalized.length >= 2) {
       state.isCheckingAi = true;
-      state.timerPausedForAi = true;
+      pauseTimerForAi();
       els.btnShoot.disabled = true;
       els.btnShoot.textContent = "Checking…";
-      showCheckingFeedback("Checking with AI referee…");
+      showCheckingFeedback("Not in offline list — checking with AI referee…");
       const verdict = await queryAiReferee(q, raw);
       const stale = state.awaitingNext
         || state.isAnimatingShot
@@ -2014,7 +1981,7 @@
         || !state.roundQuestions[state.currentIndex]
         || state.roundQuestions[state.currentIndex].id !== q.id;
       state.isCheckingAi = false;
-      state.timerPausedForAi = false;
+      resumeTimerFromAi();
       if (stale) return;
       els.btnShoot.disabled = false;
       els.btnShoot.textContent = "Launch";
@@ -2046,7 +2013,7 @@
       clearFeedback();
     }
 
-    // Log miss locally for review + instant shake feedback (no dead-arrow animation)
+    // 3. Log miss locally for review + instant shake feedback (no dead-arrow animation)
     logMissedAnswer(q, raw);
     clearSuggestion();
     showInlineFeedback("Incorrect — try another answer, or Skip.");
@@ -2843,6 +2810,10 @@
     async preloadLite() {
       try { await ensureLiteLoaded(); } catch { /* fallback handled on start */ }
     },
+    async preloadTheme(theme) {
+      if (!theme) return;
+      try { await ensureThemeLoaded(theme); } catch { /* fallback handled on submit */ }
+    },
     syncClockAndBounds(serverNow, roundStartsAt, roundEndsAt) {
       if (typeof serverNow === "number" && serverNow > 0) {
         const sample = serverNow - Date.now();
@@ -2920,6 +2891,11 @@
       state.isAdvancingTimeout = false;
       state.isCheckingAi = false;
       state.timerPausedForAi = false;
+      state.aiPausedTotalMs = 0;
+      state.aiPauseStartedMs = 0;
+
+      // Preload full offline theme JSON silently in background so offline checks are 0 ms!
+      ensureThemeLoaded(wantTheme).catch(() => {});
 
       els.hudTheme.textContent = `${wantTheme} · ${capitalize(state.selectedDifficulty)}`;
       if (window.LONGSHOT_SFX) {
@@ -2953,6 +2929,8 @@
       state.isAdvancingTimeout = false;
       state.isCheckingAi = false;
       state.timerPausedForAi = false;
+      state.aiPausedTotalMs = 0;
+      state.aiPauseStartedMs = 0;
       state.mpHasSubmittedCurrent = false;
       this.syncClockAndBounds(serverNow, roundStartsAt, roundEndsAt);
 
