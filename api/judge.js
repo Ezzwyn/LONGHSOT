@@ -15,7 +15,8 @@ import { GoogleGenAI } from "@google/genai";
 
 const MODEL = "gemini-3.5-flash-lite";
 const RATE_WINDOW_MS = 60_000;
-const RATE_MAX_REQ = 15;
+const RATE_MAX_PLAYER_REQ = 45; // per playerId per minute (generous for AI-first play)
+const RATE_MAX_IP_REQ = 180;    // high ceiling so 12 friends on the same Wi-Fi never block each other
 const MAX_CACHE_ENTRIES = 5000;
 const JUDGE_TIMEOUT_MS = 6500;
 const TIER_DISTANCES = {
@@ -48,19 +49,27 @@ function getClientIp(req) {
   return req.socket?.remoteAddress || "unknown";
 }
 
-function checkRateLimit(ip) {
+function checkBucket(key, maxReq) {
   const now = Date.now();
-  const recent = (rateBuckets.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
-  if (recent.length >= RATE_MAX_REQ) {
-    rateBuckets.set(ip, recent);
+  const recent = (rateBuckets.get(key) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+  if (recent.length >= maxReq) {
+    rateBuckets.set(key, recent);
     return false;
   }
   recent.push(now);
-  rateBuckets.set(ip, recent);
-  if (rateBuckets.size > 5000) {
+  rateBuckets.set(key, recent);
+  if (rateBuckets.size > 6000) {
     const firstKey = rateBuckets.keys().next().value;
     if (firstKey) rateBuckets.delete(firstKey);
   }
+  return true;
+}
+
+function checkRateLimit(ip, playerId) {
+  // Always guard total IP ceiling (generous for shared home Wi-Fi / parties)
+  if (!checkBucket(`ip:${ip}`, RATE_MAX_IP_REQ)) return false;
+  // Per-player limit so one person spamming never affects friends beside them
+  if (playerId) return checkBucket(`pid:${playerId}`, RATE_MAX_PLAYER_REQ);
   return true;
 }
 
@@ -189,7 +198,8 @@ export default async function handler(req, res) {
 
   // 3) Only apply rate limiting when we actually have to call Google Gemini
   const ip = getClientIp(req);
-  if (!checkRateLimit(ip)) {
+  const playerId = String(body.playerId || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 36);
+  if (!checkRateLimit(ip, playerId)) {
     return res.status(429).json({
       available: true,
       accepted: false,
@@ -206,12 +216,13 @@ export default async function handler(req, res) {
     `Player answer: ${answer}`,
     "",
     "1) Decide if the player's answer is factually valid and satisfies the exact question condition.",
+    "   Accept natural English names, common shorthand (e.g. 'hubble' for Hubble Space Telescope, 'butterfly' for butterfly stroke, 'helicopter' for aircraft), and minor typos.",
     "   Be strict about category boundaries (reject vague words, jokes, wrong types, or gibberish).",
-    "2) If valid, return its clean canonical English name in canonicalName.",
+    "2) If valid, return its clean canonical English name in canonicalName (capitalize properly).",
     "3) If valid, rate how famous/common this answer is for an average player using tier:",
-    "   - practice (Yard, 10 m): extremely famous, top 1-3 most obvious answers (e.g. Queen, Beatles, Earth, Lion, Pizza).",
-    "   - meadow (Field, 100 m): very well-known, everyday pick most people know (e.g. Coldplay, Nirvana, Cheddar, Tiger).",
-    "   - glade (Canopy, 200 m): common but takes a moment of thought (e.g. Paramore, Foo Fighters, Brie, Aardwolf).",
+    "   - practice (Yard, 10 m): extremely famous, top 1-3 most obvious answers (e.g. Airplane, Helicopter, Queen, Beatles, Earth, Lion, Pizza).",
+    "   - meadow (Field, 100 m): very well-known, everyday pick most people know (e.g. Drone, Fighter jet, Coldplay, Nirvana, Cheddar, Tiger).",
+    "   - glade (Canopy, 200 m): common but takes a moment of thought (e.g. Seaplane, Paramore, Foo Fighters, Brie, Aardwolf).",
     "   - ridge (Summit, 300 m): solid trivia knowledge, moderately familiar.",
     "   - cloud (Orbit, 600 m): obscure or specialist answer few casual players name.",
     "   - horizon (Beyond, 1000 m): genuinely rare, deep-cut, expert-level valid answer.",

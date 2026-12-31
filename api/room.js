@@ -1,18 +1,25 @@
 /* ==========================================================================
-   Longshot — Live Multiplayer Rooms API (Up to 12 Players, Zero Extra Deps)
+   Longshot — Live Multiplayer Rooms API v2 (Up to 12 Players, Atomic & Synced)
    Endpoints:
      GET  /api/room?health=1              -> { configured: true/false }
      GET  /api/room?code=ABC123&pid=...   -> sanitized room state (answers hidden until reveal!)
      POST /api/room                       -> create | join | settings | start | submit | advance | rematch | leave
 
-   Storage: Upstash Redis REST API (same free database as api/judge.js!).
-   Reads UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN
-   (or KV_REST_API_URL / KV_REST_API_TOKEN fallback).
-   Every room auto-expires after 2 hours (EX 7200) so storage stays tiny.
+   Key v2 fixes:
+   - Atomic Redis Hash per round (HSET ls:room:v1:CODE:sub:EPOCH:QIDX pid json)
+     so two players submitting at the exact same millisecond NEVER overwrite each other!
+   - Synchronized start buffer (roundStartsAt = now + 2500 ms) so every phone
+     shows the exact same question and starts counting down at the exact same second!
+   - Generous +5.0 s server grace window after roundEndsAt so mobile latency or
+     an in-flight AI check never turns a valid hit into "Time's up"!
+   - Single round-trip room creation with SET ... NX EX 7200!
+   - Supports AI-First Referee room setting (aiMode: "ai-first" | "offline").
    ========================================================================== */
 
 const ROOM_PREFIX = "ls:room:v1:";
 const ROOM_TTL_SEC = 7200;
+const START_SYNC_MS = 2500;
+const SUBMIT_GRACE_MS = 5000;
 const MAX_PLAYERS = 12;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I confusion
 const TIER_DISTANCES = {
@@ -70,6 +77,37 @@ async function redisCmd(commandArray) {
   }
 }
 
+function subHashKey(room, qIdx) {
+  const epoch = room.roundEpoch || 1;
+  return `${ROOM_PREFIX}${room.code}:sub:${epoch}:${qIdx}`;
+}
+
+function parseRedisHash(raw) {
+  const out = {};
+  if (!Array.isArray(raw)) return out;
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const k = String(raw[i]);
+    const parsed = safeJsonParse(raw[i + 1]);
+    if (parsed && typeof parsed === "object") out[k] = parsed;
+  }
+  return out;
+}
+
+async function loadSubmissions(room, qIdx = room.qIndex) {
+  const raw = await redisCmd(["HGETALL", subHashKey(room, qIdx)]);
+  const hashSubs = parseRedisHash(raw);
+  // Merge any legacy embedded submissions just in case an older room is still alive
+  const legacy = (room.submissions && room.submissions[qIdx]) || {};
+  return { ...legacy, ...hashSubs };
+}
+
+async function saveSubmissionAtomic(room, qIdx, pid, sub) {
+  const key = subHashKey(room, qIdx);
+  // HSETNX ensures a player's first valid submission locks cleanly with zero overwrite!
+  await redisCmd(["HSETNX", key, pid, JSON.stringify(sub)]);
+  await redisCmd(["EXPIRE", key, ROOM_TTL_SEC]);
+}
+
 async function loadRoom(code) {
   const raw = await redisCmd(["GET", `${ROOM_PREFIX}${code}`]);
   if (typeof raw !== "string" || !raw) return null;
@@ -116,10 +154,8 @@ function genCode() {
   return out;
 }
 
-function scoreRound(room) {
+function scoreRound(room, subs) {
   const qIdx = room.qIndex;
-  if (!room.submissions) room.submissions = {};
-  const subs = room.submissions[qIdx] || {};
   const dupRule = room.settings.dupRule === "split" ? "split" : "equal";
 
   // Count how many players gave each normalized valid answer
@@ -174,20 +210,19 @@ function scoreRound(room) {
   room.revealAt = Date.now();
 }
 
-function maybeAutoReveal(room) {
+async function maybeAutoReveal(room, subs) {
   if (room.phase !== "playing") return false;
-  const subs = (room.submissions && room.submissions[room.qIndex]) || {};
+  if (room.history && room.history[room.qIndex]) return false;
   const allSubmitted = room.players.length > 0 && room.players.every((p) => Boolean(subs[p.id]));
-  const expired = room.roundEndsAt && Date.now() >= room.roundEndsAt + 600;
+  const expired = room.roundEndsAt && Date.now() >= room.roundEndsAt + SUBMIT_GRACE_MS;
   if (allSubmitted || expired) {
-    scoreRound(room);
+    scoreRound(room, subs);
     return true;
   }
   return false;
 }
 
-function sanitizeRoom(room, viewerPid) {
-  const subs = (room.submissions && room.submissions[room.qIndex]) || {};
+function sanitizeRoom(room, viewerPid, subs = {}) {
   const canSeeAnswers = room.phase === "reveal" || room.phase === "finished";
   const lastReveal = canSeeAnswers && room.history && room.history[room.qIndex] ? room.history[room.qIndex] : null;
 
@@ -219,12 +254,18 @@ function sanitizeRoom(room, viewerPid) {
     phase: room.phase,
     hostId: room.hostId,
     maxPlayers: MAX_PLAYERS,
-    settings: room.settings,
+    roundEpoch: room.roundEpoch || 1,
+    settings: {
+      ...room.settings,
+      aiMode: room.settings.aiMode === "offline" ? "offline" : "ai-first",
+    },
     qIndex: room.qIndex,
     totalQuestions: room.questionIds.length,
     questionIds: canSeeAnswers || room.phase === "playing" ? room.questionIds : [],
     currentQuestionId: room.questionIds[room.qIndex] || null,
+    roundStartsAt: room.roundStartsAt || 0,
     roundEndsAt: room.roundEndsAt || 0,
+    graceEndsAt: room.roundEndsAt ? room.roundEndsAt + SUBMIT_GRACE_MS : 0,
     serverNow: Date.now(),
     players,
     standings: canSeeAnswers ? standings : undefined,
@@ -255,8 +296,11 @@ export default async function handler(req, res) {
     if (code.length < 4) return res.status(400).json({ error: "Enter a valid room code." });
     const room = await loadRoom(code);
     if (!room) return res.status(404).json({ error: "Room not found or expired." });
-    if (maybeAutoReveal(room)) await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+    const subs = room.phase === "playing" ? await loadSubmissions(room, room.qIndex) : {};
+    if (await maybeAutoReveal(room, subs)) {
+      await saveRoom(room);
+    }
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, subs) });
   }
 
   if (req.method !== "POST") {
@@ -277,12 +321,6 @@ export default async function handler(req, res) {
   if (!pid || pid.length < 4) return res.status(400).json({ error: "Missing player ID." });
 
   if (action === "create") {
-    let code = genCode();
-    for (let i = 0; i < 4; i += 1) {
-      const exists = await loadRoom(code);
-      if (!exists) break;
-      code = genCode();
-    }
     const s = body.settings || {};
     const settings = {
       theme: VALID_THEMES.includes(s.theme) ? s.theme : "General Knowledge",
@@ -290,32 +328,45 @@ export default async function handler(req, res) {
       questionCount: Math.max(5, Math.min(20, Number(s.questionCount) || 10)),
       timerSec: Math.max(15, Math.min(45, Number(s.timerSec) || 25)),
       dupRule: s.dupRule === "split" ? "split" : "equal",
+      aiMode: s.aiMode === "offline" ? "offline" : "ai-first",
     };
-    const room = {
-      code,
-      phase: "lobby",
-      hostId: pid,
-      settings,
-      questionIds: [],
-      qIndex: 0,
-      roundEndsAt: 0,
-      submissions: {},
-      history: [],
-      players: [{
-        id: pid,
-        name: cleanName(body.name),
-        avatar: cleanId(body.avatar) || "ranger",
-        streak: VALID_STREAKS.includes(body.streak) ? body.streak : "fire",
-        score: 0,
-        bestShot: 0,
-        bestAnswer: "",
-        joinedAt: Date.now(),
-      }],
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+
+    // Single atomic round-trip with SET ... NX EX 7200 (tiny collision retry just in case)
+    let room = null;
+    for (let i = 0; i < 3; i += 1) {
+      const code = genCode();
+      const candidate = {
+        code,
+        phase: "lobby",
+        hostId: pid,
+        roundEpoch: 1,
+        settings,
+        questionIds: [],
+        qIndex: 0,
+        roundStartsAt: 0,
+        roundEndsAt: 0,
+        history: [],
+        players: [{
+          id: pid,
+          name: cleanName(body.name),
+          avatar: cleanId(body.avatar) || "ranger",
+          streak: VALID_STREAKS.includes(body.streak) ? body.streak : "fire",
+          score: 0,
+          bestShot: 0,
+          bestAnswer: "",
+          joinedAt: Date.now(),
+        }],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      const ok = await redisCmd(["SET", `${ROOM_PREFIX}${code}`, JSON.stringify(candidate), "EX", ROOM_TTL_SEC, "NX"]);
+      if (ok === "OK") {
+        room = candidate;
+        break;
+      }
+    }
+    if (!room) return res.status(503).json({ error: "Could not allocate room code — please retry." });
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
   }
 
   const code = cleanCode(body.code);
@@ -330,7 +381,8 @@ export default async function handler(req, res) {
       existing.avatar = cleanId(body.avatar) || existing.avatar;
       existing.streak = VALID_STREAKS.includes(body.streak) ? body.streak : existing.streak;
       await saveRoom(room);
-      return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+      const subs = room.phase === "playing" ? await loadSubmissions(room, room.qIndex) : {};
+      return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, subs) });
     }
     if (room.phase !== "lobby") {
       return res.status(409).json({ error: "Match already started — ask host for a rematch or create a new room." });
@@ -349,7 +401,7 @@ export default async function handler(req, res) {
       joinedAt: Date.now(),
     });
     await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
   }
 
   if (action === "settings") {
@@ -361,8 +413,9 @@ export default async function handler(req, res) {
     if (s.questionCount !== undefined) room.settings.questionCount = Math.max(5, Math.min(20, Number(s.questionCount) || 10));
     if (s.timerSec !== undefined) room.settings.timerSec = Math.max(15, Math.min(45, Number(s.timerSec) || 25));
     if (s.dupRule === "split" || s.dupRule === "equal") room.settings.dupRule = s.dupRule;
+    if (s.aiMode === "offline" || s.aiMode === "ai-first") room.settings.aiMode = s.aiMode;
     await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
   }
 
   if (action === "start" || action === "rematch") {
@@ -371,56 +424,61 @@ export default async function handler(req, res) {
       ? body.questionIds.map((x) => cleanId(x)).filter(Boolean).slice(0, 20)
       : [];
     if (qIds.length < 1) return res.status(400).json({ error: "No questions provided." });
+    const now = Date.now();
+    room.roundEpoch = (room.roundEpoch || 1) + 1;
     room.questionIds = qIds;
     room.qIndex = 0;
     room.submissions = {};
     room.history = [];
     room.phase = "playing";
-    room.roundEndsAt = Date.now() + (room.settings.timerSec * 1000);
+    room.roundStartsAt = now + START_SYNC_MS;
+    room.roundEndsAt = room.roundStartsAt + (room.settings.timerSec * 1000);
     for (const p of room.players) {
       p.score = 0;
       p.bestShot = 0;
       p.bestAnswer = "";
     }
     await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
   }
 
   if (action === "submit") {
-    if (room.phase !== "playing") {
-      maybeAutoReveal(room);
-      return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
-    }
-    const qIdx = Number(body.qIndex);
-    if (qIdx !== room.qIndex) {
-      return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
-    }
     if (!room.players.some((p) => p.id === pid)) {
       return res.status(403).json({ error: "You are not in this room." });
     }
-    if (!room.submissions) room.submissions = {};
-    if (!room.submissions[qIdx]) room.submissions[qIdx] = {};
-    if (!room.submissions[qIdx][pid]) {
-      const mode = body.mode === "hit" ? "hit" : (body.mode === "skip" ? "skip" : "timeout");
-      const tier = mode === "hit" && TIER_DISTANCES[body.tier] ? body.tier : null;
-      const baseDistance = tier ? TIER_DISTANCES[tier] : 0;
-      const display = mode === "hit" ? String(body.display || "").trim().slice(0, 60) : "";
-      room.submissions[qIdx][pid] = {
-        mode,
-        display,
-        normKey: mode === "hit" ? normalizeAnswerKey(display) : "",
-        tier,
-        baseDistance,
-        at: Date.now(),
-      };
+    const qIdx = Number(body.qIndex);
+    if (room.phase !== "playing" || qIdx !== room.qIndex) {
+      const curSubs = room.phase === "playing" ? await loadSubmissions(room, room.qIndex) : {};
+      return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, curSubs) });
     }
-    maybeAutoReveal(room);
-    await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+    const mode = body.mode === "hit" ? "hit" : (body.mode === "skip" ? "skip" : "timeout");
+    const tier = mode === "hit" && TIER_DISTANCES[body.tier] ? body.tier : null;
+    const baseDistance = tier ? TIER_DISTANCES[tier] : 0;
+    const display = mode === "hit" ? String(body.display || "").trim().slice(0, 60) : "";
+    const sub = {
+      mode,
+      display,
+      normKey: mode === "hit" ? normalizeAnswerKey(display) : "",
+      tier,
+      baseDistance,
+      at: Date.now(),
+    };
+    await saveSubmissionAtomic(room, qIdx, pid, sub);
+
+    // Reload room + atomic hash so concurrent submissions from other players are ALL preserved!
+    const freshRoom = (await loadRoom(code)) || room;
+    const subs = await loadSubmissions(freshRoom, qIdx);
+    if (await maybeAutoReveal(freshRoom, subs)) {
+      await saveRoom(freshRoom);
+    }
+    return res.status(200).json({ ok: true, room: sanitizeRoom(freshRoom, pid, subs) });
   }
 
   if (action === "advance") {
-    if (room.phase !== "reveal") return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+    if (room.phase !== "reveal") {
+      const subs = room.phase === "playing" ? await loadSubmissions(room, room.qIndex) : {};
+      return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, subs) });
+    }
     const isHost = room.hostId === pid;
     const gracePassed = room.revealAt && Date.now() - room.revealAt > 12000;
     if (!isHost && !gracePassed) {
@@ -428,14 +486,17 @@ export default async function handler(req, res) {
     }
     if (room.qIndex + 1 >= room.questionIds.length) {
       room.phase = "finished";
+      room.roundStartsAt = 0;
       room.roundEndsAt = 0;
     } else {
+      const now = Date.now();
       room.qIndex += 1;
       room.phase = "playing";
-      room.roundEndsAt = Date.now() + (room.settings.timerSec * 1000);
+      room.roundStartsAt = now + START_SYNC_MS;
+      room.roundEndsAt = room.roundStartsAt + (room.settings.timerSec * 1000);
     }
     await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid) });
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
   }
 
   if (action === "leave") {
@@ -445,10 +506,11 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, deleted: true });
     }
     if (room.hostId === pid) room.hostId = room.players[0].id;
-    maybeAutoReveal(room);
+    const subs = room.phase === "playing" ? await loadSubmissions(room, room.qIndex) : {};
+    await maybeAutoReveal(room, subs);
     await saveRoom(room);
     return res.status(200).json({ ok: true, left: true });
   }
 
-  return res.status(400).json({ error: "Unknown room action." });
+  return res.status(400).json({ error: "Unknown action." });
 }
