@@ -17,6 +17,7 @@
    ========================================================================== */
 
 const ROOM_PREFIX = "ls:room:v1:";
+const SEEN_PREFIX = "ls:seen:v1:";
 const ROOM_TTL_SEC = 7200;
 const START_SYNC_MS = 2500;
 const SUBMIT_GRACE_MS = 12000;
@@ -217,7 +218,78 @@ async function maybeAutoReveal(room, subs) {
   return false;
 }
 
-function sanitizeRoom(room, viewerPid, subs = {}) {
+function themeSlug(theme) {
+  return String(theme || "general-knowledge").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "general-knowledge";
+}
+
+function seenKey(pid, theme) {
+  return `${SEEN_PREFIX}${pid}:${themeSlug(theme)}`;
+}
+
+const PREFIX_THEME = {
+  sp: "Sports",
+  ge: "Geography",
+  sc: "Science",
+  gk: "General Knowledge",
+  po: "Politics",
+  wi: "Wildlife",
+};
+
+function resolveIdTheme(id, fallbackTheme) {
+  const pref = String(id || "").slice(0, 2).toLowerCase();
+  return PREFIX_THEME[pref] || (fallbackTheme && fallbackTheme !== "Mixed Range" ? fallbackTheme : "General Knowledge");
+}
+
+async function savePlayerSeenIds(pid, fallbackTheme, ids) {
+  if (!pid || !Array.isArray(ids) || !ids.length) return;
+  const grouped = new Map();
+  for (const raw of ids.slice(0, 800)) {
+    const id = cleanId(raw);
+    if (!id) continue;
+    const t = resolveIdTheme(id, fallbackTheme);
+    if (!grouped.has(t)) grouped.set(t, []);
+    grouped.get(t).push(id);
+  }
+  const tasks = [];
+  for (const [t, list] of grouped.entries()) {
+    tasks.push(redisCmd(["SADD", seenKey(pid, t), ...list]));
+  }
+  await Promise.all(tasks);
+}
+
+async function getGroupAvoidIds(room) {
+  const players = Array.isArray(room.players) ? room.players : [];
+  if (!players.length) return [];
+  const theme = room.settings?.theme || "General Knowledge";
+  const keys = theme === "Mixed Range"
+    ? VALID_THEMES.filter((t) => t !== "Mixed Range").flatMap((t) => players.map((p) => seenKey(p.id, t)))
+    : players.map((p) => seenKey(p.id, theme));
+  if (!keys.length) return [];
+  const union = await redisCmd(["SUNION", ...keys.slice(0, 80)]);
+  return Array.isArray(union) ? union.map((x) => String(x)) : [];
+}
+
+async function recordRoundSeenForRoom(room, qIds) {
+  const players = Array.isArray(room.players) ? room.players : [];
+  const theme = room.settings?.theme || "General Knowledge";
+  const cleanIds = (qIds || []).map((x) => cleanId(x)).filter(Boolean);
+  if (!players.length || !cleanIds.length) return;
+  const grouped = new Map();
+  for (const id of cleanIds) {
+    const t = resolveIdTheme(id, theme);
+    if (!grouped.has(t)) grouped.set(t, []);
+    grouped.get(t).push(id);
+  }
+  const tasks = [];
+  for (const [t, ids] of grouped.entries()) {
+    for (const p of players) {
+      tasks.push(redisCmd(["SADD", seenKey(p.id, t), ...ids]));
+    }
+  }
+  await Promise.all(tasks);
+}
+
+function sanitizeRoom(room, viewerPid, subs = {}, avoidIds = undefined) {
   const canSeeAnswers = room.phase === "reveal" || room.phase === "finished";
   const lastReveal = canSeeAnswers && room.history && room.history[room.qIndex] ? room.history[room.qIndex] : null;
 
@@ -267,6 +339,7 @@ function sanitizeRoom(room, viewerPid, subs = {}) {
     lockedCount: players.filter((p) => p.locked).length,
     reveal: lastReveal,
     historyCount: (room.history || []).filter(Boolean).length,
+    avoidIds: Array.isArray(avoidIds) ? avoidIds : undefined,
   };
 }
 
@@ -295,7 +368,9 @@ export default async function handler(req, res) {
     if (await maybeAutoReveal(room, subs)) {
       await saveRoom(room);
     }
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, subs) });
+    const wantAvoid = pid === room.hostId && (room.phase === "lobby" || room.phase === "finished");
+    const avoidIds = wantAvoid ? await getGroupAvoidIds(room) : undefined;
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, subs, avoidIds) });
   }
 
   if (req.method !== "POST") {
@@ -361,7 +436,11 @@ export default async function handler(req, res) {
       }
     }
     if (!room) return res.status(503).json({ error: "Could not allocate room code — please retry." });
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
+    if (Array.isArray(body.seenIds) && body.seenIds.length) {
+      await savePlayerSeenIds(pid, settings.theme, body.seenIds);
+    }
+    const avoidIds = await getGroupAvoidIds(room);
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}, avoidIds) });
   }
 
   const code = cleanCode(body.code);
@@ -396,7 +475,11 @@ export default async function handler(req, res) {
       joinedAt: Date.now(),
     });
     await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
+    if (Array.isArray(body.seenIds) && body.seenIds.length) {
+      await savePlayerSeenIds(pid, room.settings.theme, body.seenIds);
+    }
+    const avoidIds = pid === room.hostId ? await getGroupAvoidIds(room) : undefined;
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}, avoidIds) });
   }
 
   if (action === "settings") {
@@ -410,7 +493,8 @@ export default async function handler(req, res) {
     if (s.dupRule === "split" || s.dupRule === "equal") room.settings.dupRule = s.dupRule;
     if (s.aiMode === "offline" || s.aiMode === "ai-first") room.settings.aiMode = s.aiMode;
     await saveRoom(room);
-    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
+    const avoidIds = await getGroupAvoidIds(room);
+    return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}, avoidIds) });
   }
 
   if (action === "start" || action === "rematch") {
@@ -434,6 +518,8 @@ export default async function handler(req, res) {
       p.bestAnswer = "";
     }
     await saveRoom(room);
+    // Permanently save played IDs for EVERY player in the room so nobody gets repeats even after closing the app!
+    await recordRoundSeenForRoom(room, qIds);
     return res.status(200).json({ ok: true, room: sanitizeRoom(room, pid, {}) });
   }
 
