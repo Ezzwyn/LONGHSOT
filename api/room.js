@@ -19,9 +19,8 @@
 const ROOM_PREFIX = "ls:room:v1:";
 const ROOM_TTL_SEC = 7200;
 const START_SYNC_MS = 2500;
-const SUBMIT_GRACE_MS = 5000;
+const SUBMIT_GRACE_MS = 12000;
 const MAX_PLAYERS = 12;
-const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I confusion
 const TIER_DISTANCES = {
   practice: 10,
   meadow: 100,
@@ -125,7 +124,7 @@ function safeJsonParse(str) {
 }
 
 function cleanCode(raw) {
-  return String(raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+  return String(raw || "").replace(/[^0-9]/g, "").slice(0, 6);
 }
 
 function cleanName(raw) {
@@ -147,11 +146,7 @@ function normalizeAnswerKey(raw) {
 }
 
 function genCode() {
-  let out = "";
-  for (let i = 0; i < 6; i += 1) {
-    out += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
-  }
-  return out;
+  return String(100000 + Math.floor(Math.random() * 900000));
 }
 
 function scoreRound(room, subs) {
@@ -293,7 +288,7 @@ export default async function handler(req, res) {
     }
     const code = cleanCode(req.query?.code);
     const pid = cleanId(req.query?.pid);
-    if (code.length < 4) return res.status(400).json({ error: "Enter a valid room code." });
+    if (code.length !== 6) return res.status(400).json({ error: "Enter a valid 6-digit room code." });
     const room = await loadRoom(code);
     if (!room) return res.status(404).json({ error: "Room not found or expired." });
     const subs = room.phase === "playing" ? await loadSubmissions(room, room.qIndex) : {};
@@ -370,7 +365,7 @@ export default async function handler(req, res) {
   }
 
   const code = cleanCode(body.code);
-  if (code.length < 4) return res.status(400).json({ error: "Invalid room code." });
+  if (code.length !== 6) return res.status(400).json({ error: "Invalid 6-digit room code." });
   const room = await loadRoom(code);
   if (!room) return res.status(404).json({ error: "Room not found or expired." });
 
