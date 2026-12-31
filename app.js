@@ -496,8 +496,16 @@
 
   function shuffle(array) {
     const arr = array.slice();
+    const hasCrypto = typeof window !== "undefined" && window.crypto && window.crypto.getRandomValues;
     for (let i = arr.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
+      let j;
+      if (hasCrypto) {
+        const buf = new Uint32Array(1);
+        window.crypto.getRandomValues(buf);
+        j = buf[0] % (i + 1);
+      } else {
+        j = Math.floor(Math.random() * (i + 1));
+      }
       [arr[i], arr[j]] = [arr[j], arr[i]];
     }
     return arr;
@@ -2828,7 +2836,20 @@
         state.mpRoundEndsAt = roundEndsAt;
       }
     },
-    async pickQuestionIds(theme, difficulty, count, aiMode = "ai-first") {
+    getSeenIds(theme) {
+      const wantTheme = theme || "General Knowledge";
+      if (wantTheme === MIXED_THEME) {
+        const out = [];
+        for (const t of Object.keys(state.seenByTheme || {})) {
+          const arr = state.seenByTheme[t];
+          if (Array.isArray(arr)) out.push(...arr);
+        }
+        return out.slice(-800);
+      }
+      const arr = state.seenByTheme[wantTheme];
+      return Array.isArray(arr) ? arr.slice(-800) : [];
+    },
+    async pickQuestionIds(theme, difficulty, count, aiMode = "ai-first", serverAvoidIds = []) {
       const wantTheme = theme || "General Knowledge";
       let source = [];
       if (aiMode !== "offline") {
@@ -2845,14 +2866,59 @@
           source = state.questionsByTheme.get(wantTheme) || [];
         }
       }
-      let pool = source.filter((q) => q.difficulty === difficulty);
-      if (pool.length < count) pool = [...source];
-      const shuffled = [...pool];
-      for (let i = shuffled.length - 1; i > 0; i -= 1) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+
+      // Combine local seenByTheme + EVERY player's permanent Redis seen IDs!
+      const seenSet = new Set(Array.isArray(serverAvoidIds) ? serverAvoidIds : []);
+      if (wantTheme === MIXED_THEME) {
+        for (const t of state.themes) {
+          for (const id of getSeenSetForTheme(t)) seenSet.add(id);
+        }
+      } else {
+        for (const id of getSeenSetForTheme(wantTheme)) seenSet.add(id);
       }
-      return shuffled.slice(0, Math.min(count, shuffled.length)).map((q) => q.id);
+
+      // Strictly prefer UNSEEN questions from requested difficulty first,
+      // then expand to UNSEEN questions from other difficulties in the same theme
+      // (so all 119 GK questions play with zero repeats before recycling!).
+      const order = difficulty === "easy"
+        ? ["easy", "medium", "hard"]
+        : difficulty === "hard"
+          ? ["hard", "medium", "easy"]
+          : ["medium", "easy", "hard"];
+
+      const picked = [];
+      const pickedIds = new Set();
+      for (const d of order) {
+        if (picked.length >= count) break;
+        const unseenBucket = shuffle(source.filter((q) => q.difficulty === d && !seenSet.has(q.id)));
+        for (const q of unseenBucket) {
+          if (picked.length >= count) break;
+          if (!pickedIds.has(q.id)) {
+            picked.push(q);
+            pickedIds.add(q.id);
+          }
+        }
+      }
+
+      // Only after EVERY single question in this theme has been played by the group,
+      // start a brand-new cryptographically shuffled cycle!
+      if (picked.length < count) {
+        const freshPool = shuffle(source.filter((q) => !pickedIds.has(q.id)));
+        for (const q of freshPool) {
+          if (picked.length >= count) break;
+          picked.push(q);
+          pickedIds.add(q.id);
+        }
+      }
+
+      // Also save locally right away
+      for (const q of picked) {
+        const list = Array.isArray(state.seenByTheme[q.theme]) ? state.seenByTheme[q.theme] : [];
+        if (!list.includes(q.id)) list.push(q.id);
+        state.seenByTheme[q.theme] = list;
+      }
+      saveSeenByTheme();
+      return shuffle(picked).map((q) => q.id);
     },
     async startMultiplayerRound({ theme, difficulty, timerSec, aiMode, questionIds, qIndex, totalScore, serverNow, roundStartsAt, roundEndsAt }) {
       const wantTheme = theme || "General Knowledge";
@@ -2872,6 +2938,14 @@
       }
       const roundQs = (questionIds || []).map((id) => byId.get(id)).filter(Boolean);
       if (!roundQs.length) throw new Error("Could not load room questions.");
+
+      // Record played IDs in THIS player's localStorage too so whoever hosts next skips them!
+      for (const q of roundQs) {
+        const list = Array.isArray(state.seenByTheme[q.theme]) ? state.seenByTheme[q.theme] : [];
+        if (!list.includes(q.id)) list.push(q.id);
+        state.seenByTheme[q.theme] = list;
+      }
+      saveSeenByTheme();
 
       state.mpActive = true;
       state.mpAiMode = wantAiMode;

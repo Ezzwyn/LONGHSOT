@@ -422,11 +422,13 @@
     const prof = bridge() ? bridge().getProfile() : { name: "Archer", avatar: "ranger", streak: "fire" };
     els.btnCreate.disabled = true;
     try {
+      const seenIds = bridge() && bridge().getSeenIds ? bridge().getSeenIds(els.createTheme.value) : [];
       const res = await apiPost({
         action: "create",
         name: prof.name,
         avatar: prof.avatar,
         streak: prof.streak,
+        seenIds,
         settings: {
           theme: els.createTheme.value,
           difficulty: els.createDiff.value,
@@ -457,12 +459,14 @@
     const prof = bridge() ? bridge().getProfile() : { name: "Archer", avatar: "ranger", streak: "fire" };
     els.btnJoin.disabled = true;
     try {
+      const seenIds = bridge() && bridge().getSeenIds ? bridge().getSeenIds("Mixed Range") : [];
       const res = await apiPost({
         action: "join",
         code,
         name: prof.name,
         avatar: prof.avatar,
         streak: prof.streak,
+        seenIds,
       });
       if (!res.ok) {
         setBanner(res.data?.error || "Could not join room.");
@@ -490,7 +494,8 @@
     const btn = isRematch ? els.btnRematch : els.btnStart;
     if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
     try {
-      const qIds = await bridge().pickQuestionIds(s.theme, s.difficulty, s.questionCount, s.aiMode);
+      const avoidIds = Array.isArray(currentRoom.avoidIds) ? currentRoom.avoidIds : [];
+      const qIds = await bridge().pickQuestionIds(s.theme, s.difficulty, s.questionCount, s.aiMode, avoidIds);
       const res = await apiPost({
         action: isRematch ? "rematch" : "start",
         code: currentRoom.code,
