@@ -927,6 +927,15 @@ body[data-stage="4"] .timer-badge.is-urgent { color: #FF9A9E; }
 
 .feedback-msg { margin: 0; font-size: 0.9rem; font-weight: 600; color: var(--warn); }
 .feedback-msg.is-visible { padding: 6px 12px; border-radius: var(--radius-sm); background: var(--warn-bg); }
+.feedback-msg.is-checking {
+  color: var(--ink-soft, var(--text-secondary));
+  background: rgba(120, 145, 190, 0.14);
+  animation: checkingPulse 1.1s ease-in-out infinite;
+}
+@keyframes checkingPulse {
+  0%, 100% { opacity: 0.72; }
+  50% { opacity: 1; }
+}
 
 /* Floating Result Banner (after arrow lands — no recommended answers) */
 .floating-result {

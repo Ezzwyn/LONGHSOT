@@ -308,6 +308,7 @@
     awaitingNext: false,
     isAnimatingShot: false,
     isAdvancingTimeout: false,
+    isCheckingAi: false,
     bestScores: {},
     engine: null,
     pendingSuggestion: null, // { rawInput, form, match }
@@ -1311,7 +1312,14 @@
 
   function clearFeedback() {
     els.feedbackMsg.textContent = "";
+    els.feedbackMsg.classList.remove("is-visible", "is-checking");
+    els.answerInput.classList.remove("is-error");
+  }
+
+  function showCheckingFeedback(message) {
+    els.feedbackMsg.textContent = message;
     els.feedbackMsg.classList.remove("is-visible");
+    els.feedbackMsg.classList.add("is-visible", "is-checking");
     els.answerInput.classList.remove("is-error");
   }
 
@@ -1329,6 +1337,7 @@
 
   function showInlineFeedback(message) {
     els.feedbackMsg.textContent = message;
+    els.feedbackMsg.classList.remove("is-checking");
     els.feedbackMsg.classList.add("is-visible");
     els.answerInput.classList.remove("is-error");
     void els.answerInput.offsetWidth;
@@ -1468,6 +1477,7 @@
     const q = state.roundQuestions[state.currentIndex];
     state.awaitingNext = false;
     state.isAdvancingTimeout = false;
+    state.isCheckingAi = false;
     clearFeedback();
     clearSuggestion();
     els.timeoutToast.classList.add("hidden");
@@ -1480,6 +1490,7 @@
     els.answerInput.value = "";
     els.answerInput.disabled = false;
     els.btnShoot.disabled = false;
+    els.btnShoot.textContent = "Launch";
     els.btnSkip.disabled = false;
     els.questionBox.classList.remove("hidden");
     els.resultPanel.classList.add("hidden");
@@ -1663,7 +1674,7 @@
     if (state.aiAvailable === false) return null;
 
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 4500);
+    const timer = window.setTimeout(() => controller.abort(), 8500);
     try {
       const res = await fetch("/api/judge", {
         method: "POST",
@@ -1677,16 +1688,35 @@
         signal: controller.signal,
       });
       window.clearTimeout(timer);
-      if (res.status === 503 || res.status === 404 || res.status === 405) {
+
+      // Only permanently disable AI if no serverless route exists (e.g. local static server)
+      if (res.status === 404 || res.status === 405) {
         state.aiAvailable = false;
         return null;
       }
-      if (!res.ok) return null;
-      const data = await res.json();
-      if (data && data.available === false) {
+
+      const data = await res.json().catch(() => null);
+
+      // Only permanently disable AI if the server explicitly reports GEMINI_API_KEY is missing
+      if (data && data.unconfigured === true) {
         state.aiAvailable = false;
         return null;
       }
+
+      // Rate limit or transient server/Gemini error: NEVER disable AI for future shots!
+      if (res.status === 429) {
+        return { transient: true, reason: (data && data.reason) || "Too many AI checks — please wait a moment." };
+      }
+      if (res.status === 503 || res.status === 502 || res.status >= 500 || (data && data.transient === true)) {
+        return { transient: true, reason: (data && data.reason) || "AI check timed out — please try again." };
+      }
+      if (!res.ok || !data) {
+        return { transient: true, reason: "AI referee was busy — please try again." };
+      }
+      if (data.available === false) {
+        return { transient: true, reason: data.reason || "AI referee temporarily unavailable — try again." };
+      }
+
       state.aiAvailable = true;
       if (typeof data.accepted === "boolean") {
         const validTier = data.tier && TIER_MAP.has(data.tier) ? data.tier : (data.accepted ? "ridge" : null);
@@ -1714,15 +1744,14 @@
       return null;
     } catch {
       window.clearTimeout(timer);
-      // Offline / local static server without serverless endpoint
-      state.aiAvailable = false;
-      return null;
+      // Timeout or temporary mobile network blip — keep AI enabled for the next shot!
+      return { transient: true, reason: "AI check took too long — please try again." };
     }
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
-    if (state.awaitingNext || state.isAnimatingShot || state.isAdvancingTimeout) return;
+    if (state.awaitingNext || state.isAnimatingShot || state.isAdvancingTimeout || state.isCheckingAi) return;
 
     const raw = els.answerInput.value;
     const normalized = normalizeText(raw);
@@ -1805,10 +1834,22 @@
       return;
     }
     if (state.aiAvailable !== false && normalized.length >= 2) {
+      state.isCheckingAi = true;
       els.btnShoot.disabled = true;
+      els.btnShoot.textContent = "Checking…";
+      showCheckingFeedback("Checking with AI referee…");
       const verdict = await queryAiReferee(q, raw);
+      const stale = state.awaitingNext
+        || state.isAnimatingShot
+        || state.isAdvancingTimeout
+        || !state.roundQuestions[state.currentIndex]
+        || state.roundQuestions[state.currentIndex].id !== q.id;
+      state.isCheckingAi = false;
+      if (stale) return;
       els.btnShoot.disabled = false;
+      els.btnShoot.textContent = "Launch";
       if (verdict && verdict.accepted) {
+        clearFeedback();
         const vTier = (verdict.tier && TIER_MAP.has(verdict.tier)) ? verdict.tier : "ridge";
         const vDist = TIER_MAP.get(vTier).distance;
         await fireAcceptedShot(
@@ -1819,6 +1860,12 @@
         );
         return;
       }
+      if (verdict && verdict.transient) {
+        clearSuggestion();
+        showInlineFeedback(verdict.reason || "AI check timed out — please try again.");
+        els.answerInput.focus();
+        return;
+      }
       if (verdict && verdict.accepted === false && verdict.reason) {
         logMissedAnswer(q, raw);
         clearSuggestion();
@@ -1826,6 +1873,7 @@
         els.answerInput.focus();
         return;
       }
+      clearFeedback();
     }
 
     // 6. Log miss locally for review + instant shake feedback (no dead-arrow animation)
@@ -1837,6 +1885,8 @@
 
   function handleSkip() {
     if (state.awaitingNext || state.isAnimatingShot || state.isAdvancingTimeout) return;
+    state.isCheckingAi = false;
+    els.btnShoot.textContent = "Launch";
     stopTimer();
     clearFeedback();
     clearSuggestion();
@@ -1864,6 +1914,8 @@
   function handleTimeUp() {
     if (state.awaitingNext || state.isAnimatingShot || state.isAdvancingTimeout) return;
     state.isAdvancingTimeout = true;
+    state.isCheckingAi = false;
+    els.btnShoot.textContent = "Launch";
     clearFeedback();
     clearSuggestion();
     if (window.LONGSHOT_SFX) window.LONGSHOT_SFX.timeout();
