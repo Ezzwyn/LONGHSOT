@@ -254,6 +254,14 @@
         <button id="btn-mp-leave-game" type="button" class="mp-leave-mini" title="Leave room">Leave</button>
       </div>
 
+      <!-- Multiplayer Sync Countdown Overlay (exact-second shared start) -->
+      <div id="mp-sync-overlay" class="mp-sync-overlay hidden" role="status" aria-live="assertive">
+        <div class="mp-sync-card">
+          <span id="mp-sync-label" class="mp-sync-label">Get Ready</span>
+          <strong id="mp-sync-num" class="mp-sync-num">2</strong>
+        </div>
+      </div>
+
       <!-- Result Banner (shown after shot lands or skip — NO answer recommendations) -->
       <div id="result-panel" class="card floating-result hidden" role="status" aria-live="polite">
         <div class="result-top">
@@ -500,6 +508,13 @@
             <div class="mp-rule-pills">
               <button type="button" class="mp-rule-btn is-active" data-dup="equal">Equal points (Full)</button>
               <button type="button" class="mp-rule-btn" data-dup="split">Split points (÷ shared)</button>
+            </div>
+          </div>
+          <div class="mp-rule-choice" role="radiogroup" aria-label="Answer referee mode">
+            <span class="mp-rule-label">Answer Referee:</span>
+            <div class="mp-rule-pills">
+              <button type="button" class="mp-ai-btn is-active" data-ai="ai-first">AI Referee (Recommended)</button>
+              <button type="button" class="mp-ai-btn" data-ai="offline">Offline List Only</button>
             </div>
           </div>
           <button id="btn-mp-create" type="button" class="btn btn-primary btn-lg mp-full-btn">Create Room</button>

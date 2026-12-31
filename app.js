@@ -298,6 +298,18 @@
     seenByTheme: {},            // { [themeName]: [permanentId, ...] }
     aiCache: {},                // { "qId::normAns": verdict }
     aiAvailable: null,          // null=unknown, true/false after probe
+    aiFirst: true,              // AI-First Referee ON by default (Gemini + permanent shared cache!)
+    liteQuestions: null,        // Compact 125 KB index for ALL 686 questions
+    liteById: new Map(),
+    liteByTheme: new Map(),
+    mpActive: false,
+    mpAiMode: "ai-first",
+    mpClockOffsetMs: 0,
+    mpRoundStartsAt: 0,
+    mpRoundEndsAt: 0,
+    mpHasSubmittedCurrent: false,
+    mpSyncRaf: null,
+    timerPausedForAi: false,
     pendingResetThemes: null,
     selectedTheme: null,      // Must pick theme before difficulty appears
     selectedDifficulty: null, // Must pick difficulty before Start enables
@@ -979,6 +991,36 @@
     };
   }
 
+  async function ensureLiteLoaded() {
+    if (state.liteQuestions) return state.liteQuestions;
+    const res = await fetch("./data/questions-lite.json", { cache: "default" });
+    if (!res.ok) throw new Error(`HTTP ${res.status} loading questions-lite.json`);
+    const data = await res.json();
+    const list = Array.isArray(data.questions) ? data.questions : [];
+    state.liteById.clear();
+    state.liteByTheme.clear();
+    state.liteQuestions = list.map((raw) => {
+      const q = {
+        id: raw.id,
+        theme: raw.theme,
+        difficulty: raw.difficulty || "medium",
+        prompt: raw.prompt,
+        condition: raw.condition || "",
+        source: "ai-first",
+        isLite: true,
+        byTier: {},
+        lookup: new Map(),
+        shortcuts: new Map(),
+        searchForms: [],
+      };
+      state.liteById.set(q.id, q);
+      if (!state.liteByTheme.has(q.theme)) state.liteByTheme.set(q.theme, []);
+      state.liteByTheme.get(q.theme).push(q);
+      return q;
+    });
+    return state.liteQuestions;
+  }
+
   async function ensureThemeLoaded(theme) {
     if (theme === MIXED_THEME) {
       await Promise.all(state.themes.map((t) => ensureThemeLoaded(t)));
@@ -991,13 +1033,26 @@
     if (state.questionsByTheme.has(theme)) return state.questionsByTheme.get(theme);
     const file = state.themeFiles.get(theme);
     if (!file) return [];
-    const res = await fetch(`./${file}`, { cache: "no-store" });
+    const res = await fetch(`./${file}`, { cache: "default" });
     if (!res.ok) throw new Error(`HTTP ${res.status} loading ${file}`);
     const data = await res.json();
     const list = Array.isArray(data.questions) ? data.questions : [];
     const indexed = list.map((q) => indexQuestion(q, theme));
     state.questionsByTheme.set(theme, indexed);
     return indexed;
+  }
+
+  async function ensureOfflineDataForQuestion(q) {
+    if (!q || !q.isLite) return q;
+    try {
+      const fullList = await ensureThemeLoaded(q.theme);
+      const found = fullList.find((x) => x.id === q.id);
+      if (found) {
+        state.roundQuestions[state.currentIndex] = found;
+        return found;
+      }
+    } catch { /* ignore if offline load fails */ }
+    return q;
   }
 
   async function loadQuestions() {
@@ -1044,6 +1099,8 @@
       updateStartGate();
       applySkyStage(0);
       showScreen(els.screenStart);
+      // Warm up tiny 125 KB question index in the background so solo & rooms start instantly!
+      ensureLiteLoaded().catch(() => {});
     } catch (err) {
       els.loadingText.classList.add("hidden");
       els.loadErrorMsg.textContent = `Could not load data/manifest.json (${err.message}).`;
@@ -1248,10 +1305,20 @@
 
   function stopTimer() {
     state.timerActive = false;
+    state.timerPausedForAi = false;
     if (state.timerRaf !== null) {
       cancelAnimationFrame(state.timerRaf);
       state.timerRaf = null;
     }
+  }
+
+  function stopMpSyncCountdown() {
+    if (state.mpSyncRaf !== null) {
+      cancelAnimationFrame(state.mpSyncRaf);
+      state.mpSyncRaf = null;
+    }
+    const ov = document.getElementById("mp-sync-overlay");
+    if (ov) ov.classList.add("hidden");
   }
 
   function timerTick(now) {
@@ -1259,16 +1326,21 @@
       state.timerRaf = null;
       return;
     }
-    if (document.hidden) {
+    if (state.timerPausedForAi || document.hidden) {
       state.timerLastTickMs = now;
       state.timerRaf = requestAnimationFrame(timerTick);
       return;
     }
 
-    const dt = Math.min(now - state.timerLastTickMs, 250);
-    state.timerLastTickMs = now;
     const prevSec = Math.ceil(state.timerRemainingMs / 1000);
-    state.timerRemainingMs = Math.max(0, state.timerRemainingMs - dt);
+    if (state.mpActive && state.mpRoundEndsAt > 0) {
+      const serverEst = Date.now() + state.mpClockOffsetMs;
+      state.timerRemainingMs = Math.max(0, state.mpRoundEndsAt - serverEst);
+    } else {
+      const dt = Math.min(now - state.timerLastTickMs, 250);
+      state.timerRemainingMs = Math.max(0, state.timerRemainingMs - dt);
+    }
+    state.timerLastTickMs = now;
     const nextSec = Math.ceil(state.timerRemainingMs / 1000);
     if (nextSec < prevSec && nextSec >= 1 && nextSec <= 5 && window.LONGSHOT_SFX) {
       window.LONGSHOT_SFX.tick(nextSec);
@@ -1349,7 +1421,7 @@
     const targets = theme === MIXED_THEME ? state.themes : [theme];
     const exhausted = [];
     for (const t of targets) {
-      const pool = state.questionsByTheme.get(t) || [];
+      const pool = state.questionsByTheme.get(t) || state.liteByTheme.get(t) || [];
       const seen = getSeenSetForTheme(t);
       if (pool.length > 0 && pool.every((q) => seen.has(q.id))) {
         exhausted.push(t);
@@ -1370,10 +1442,10 @@
     if (els.resetPoolModal) els.resetPoolModal.classList.remove("hidden");
   }
 
-  function pickRoundQuestions(theme, difficulty, count) {
-    const basePool = theme === MIXED_THEME
-      ? state.allQuestions
-      : (state.questionsByTheme.get(theme) || []);
+  function pickRoundQuestions(theme, difficulty, count, useLite = false) {
+    const basePool = useLite && state.liteQuestions
+      ? (theme === MIXED_THEME ? state.liteQuestions : (state.liteByTheme.get(theme) || []))
+      : (theme === MIXED_THEME ? state.allQuestions : (state.questionsByTheme.get(theme) || []));
 
     const order = difficulty === "easy"
       ? ["easy", "medium", "hard"]
@@ -1423,14 +1495,23 @@
   async function startGame(skipResetPrompt = false) {
     if (!state.selectedTheme || !state.selectedDifficulty) return;
 
+    const wantLite = state.aiFirst && state.aiAvailable !== false;
     try {
       els.btnStart.disabled = true;
-      await ensureThemeLoaded(state.selectedTheme);
+      if (wantLite) {
+        await ensureLiteLoaded();
+      } else {
+        await ensureThemeLoaded(state.selectedTheme);
+      }
     } catch (err) {
-      els.btnStart.disabled = false;
-      els.startPromptHint.textContent = `Could not load ${state.selectedTheme} (${err.message}).`;
-      els.startPromptHint.classList.remove("hidden");
-      return;
+      try {
+        await ensureThemeLoaded(state.selectedTheme);
+      } catch (err2) {
+        els.btnStart.disabled = false;
+        els.startPromptHint.textContent = `Could not load ${state.selectedTheme} (${err2.message || err.message}).`;
+        els.startPromptHint.classList.remove("hidden");
+        return;
+      }
     }
     els.btnStart.disabled = false;
 
@@ -1442,7 +1523,12 @@
       }
     }
 
-    const chosen = pickRoundQuestions(state.selectedTheme, state.selectedDifficulty, state.questionCount);
+    const chosen = pickRoundQuestions(
+      state.selectedTheme,
+      state.selectedDifficulty,
+      state.questionCount,
+      wantLite && Boolean(state.liteQuestions)
+    );
     if (chosen.length === 0) return;
 
     state.roundQuestions = chosen;
@@ -1452,6 +1538,11 @@
     state.awaitingNext = false;
     state.isAnimatingShot = false;
     state.isAdvancingTimeout = false;
+    state.isCheckingAi = false;
+    state.timerPausedForAi = false;
+    state.mpActive = false;
+    state.mpHasSubmittedCurrent = false;
+    stopMpSyncCountdown();
 
     els.hudTheme.textContent = `${state.selectedTheme} · ${capitalize(state.selectedDifficulty)}`;
     els.shareStatus.textContent = "";
@@ -1478,6 +1569,8 @@
     state.awaitingNext = false;
     state.isAdvancingTimeout = false;
     state.isCheckingAi = false;
+    state.timerPausedForAi = false;
+    state.mpHasSubmittedCurrent = false;
     clearFeedback();
     clearSuggestion();
     els.timeoutToast.classList.add("hidden");
@@ -1562,6 +1655,20 @@
       mode: "hit",
     });
 
+    // CRITICAL MULTIPLAYER FIX: send the valid shot to /api/room IMMEDIATELY
+    // BEFORE playing the 2-4 s bow-draw & flight animation, so the server never
+    // marks a player as "Time's up" while their arrow is still in the air!
+    if (state.mpActive && !state.mpHasSubmittedCurrent && window.LONGSHOT_MP && window.LONGSHOT_MP.onLocalResult) {
+      state.mpHasSubmittedCurrent = true;
+      els.btnNext.classList.add("hidden");
+      window.LONGSHOT_MP.onLocalResult({
+        mode: "hit",
+        tier: match.tier,
+        display: match.display,
+        distance: match.distance,
+      });
+    }
+
     if (window.LONGSHOT_SFX) window.LONGSHOT_SFX.draw(match.tier);
 
     let didImpactSound = false;
@@ -1602,14 +1709,8 @@
       aiVerified: Boolean(opts.aiVerified),
     });
 
-    if (state.mpActive && window.LONGSHOT_MP && window.LONGSHOT_MP.onLocalResult) {
+    if (state.mpActive) {
       els.btnNext.classList.add("hidden");
-      window.LONGSHOT_MP.onLocalResult({
-        mode: "hit",
-        tier: match.tier,
-        display: match.display,
-        distance: match.distance,
-      });
     } else {
       els.btnNext.classList.remove("hidden");
     }
@@ -1675,6 +1776,8 @@
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 8500);
+    let pid = "";
+    try { pid = window.localStorage.getItem("longshot-mp-pid-v1") || ""; } catch { pid = ""; }
     try {
       const res = await fetch("/api/judge", {
         method: "POST",
@@ -1684,6 +1787,7 @@
           prompt: question.prompt,
           condition: question.condition || "",
           answer: rawInput.trim(),
+          playerId: pid,
         }),
         signal: controller.signal,
       });
@@ -1763,16 +1867,12 @@
       return;
     }
 
-    const q = state.roundQuestions[state.currentIndex];
+    let q = state.roundQuestions[state.currentIndex];
+    const useAiFirst = state.mpActive
+      ? (state.mpAiMode !== "offline" && state.aiAvailable !== false)
+      : (state.aiFirst && state.aiAvailable !== false);
 
-    // 1. Exact match (canonical answers, aliases, plurals, spelling variants)
-    const exactMatch = q.lookup.get(normalized);
-    if (exactMatch) {
-      await fireAcceptedShot(exactMatch, raw, null);
-      return;
-    }
-
-    // 1b. Permanent client-side memory of previously verified Gemini answers (0 ms, never asks Gemini twice!)
+    // 0. Permanent client-side memory of previously verified Gemini answers (0 ms, never asks Gemini twice!)
     const cachedAi = state.aiCache[`${q.id}::${normalized}`];
     if (cachedAi && cachedAi.accepted) {
       const cTier = (cachedAi.tier && TIER_MAP.has(cachedAi.tier)) ? cachedAi.tier : "ridge";
@@ -1781,27 +1881,103 @@
         { display: cachedAi.canonicalName || raw.trim(), tier: cTier, distance: cDist },
         raw,
         null,
-        { aiVerified: false }
+        { aiVerified: true }
       );
       return;
     }
+    if (cachedAi && cachedAi.accepted === false) {
+      logMissedAnswer(q, raw);
+      clearSuggestion();
+      showInlineFeedback(cachedAi.reason || "Incorrect — try another answer, or Skip.");
+      els.answerInput.focus();
+      return;
+    }
 
-    // 2. Per-question shorthand shortcut (e.g. "soprano" -> "Soprano saxophone" ONLY on gk-0001!)
+    // 1. AI-FIRST REFEREE MODE (default ON for every question!):
+    //    Checks shared Upstash Redis (~60 ms) -> Gemini (~0.6-1.5 s) -> saved forever!
+    //    Pauses the player's timer while Gemini thinks so no second is lost!
+    if (useAiFirst && normalized.length >= 2) {
+      state.isCheckingAi = true;
+      state.timerPausedForAi = true;
+      els.btnShoot.disabled = true;
+      els.btnShoot.textContent = "Checking…";
+      showCheckingFeedback("Checking with AI referee…");
+      const verdict = await queryAiReferee(q, raw);
+      const stale = state.awaitingNext
+        || state.isAnimatingShot
+        || state.isAdvancingTimeout
+        || !state.roundQuestions[state.currentIndex]
+        || state.roundQuestions[state.currentIndex].id !== q.id;
+      state.isCheckingAi = false;
+      state.timerPausedForAi = false;
+      if (stale) return;
+      els.btnShoot.disabled = false;
+      els.btnShoot.textContent = "Launch";
+      if (verdict && verdict.accepted) {
+        clearFeedback();
+        const vTier = (verdict.tier && TIER_MAP.has(verdict.tier)) ? verdict.tier : "ridge";
+        const vDist = TIER_MAP.get(vTier).distance;
+        await fireAcceptedShot(
+          { display: verdict.canonicalName || raw.trim(), tier: vTier, distance: vDist },
+          raw,
+          null,
+          { aiVerified: true }
+        );
+        return;
+      }
+      if (verdict && verdict.transient) {
+        // AI hiccup / timeout: try offline fallback list if available before showing retry error
+        if (q.isLite) {
+          q = await ensureOfflineDataForQuestion(q);
+          const fallbackExact = q.lookup.get(normalized);
+          if (fallbackExact) {
+            clearFeedback();
+            await fireAcceptedShot(fallbackExact, raw, null);
+            return;
+          }
+        }
+        clearSuggestion();
+        showInlineFeedback(verdict.reason || "AI check timed out — please try again.");
+        els.answerInput.focus();
+        return;
+      }
+      if (verdict && verdict.accepted === false && verdict.reason) {
+        logMissedAnswer(q, raw);
+        clearSuggestion();
+        showInlineFeedback(verdict.reason);
+        els.answerInput.focus();
+        return;
+      }
+      clearFeedback();
+    }
+
+    // 2. Offline fallback (used automatically if Offline mode selected, or if Gemini is unconfigured)
+    if (q.isLite) {
+      q = await ensureOfflineDataForQuestion(q);
+    }
+
+    // Exact match (canonical answers, aliases, plurals, spelling variants)
+    const exactMatch = q.lookup.get(normalized);
+    if (exactMatch) {
+      await fireAcceptedShot(exactMatch, raw, null);
+      return;
+    }
+
+    // Per-question shorthand shortcut (e.g. "soprano" -> "Soprano saxophone" ONLY on gk-0001!)
     const shortcutMatch = q.shortcuts ? q.shortcuts.get(normalized) : null;
     if (shortcutMatch) {
       await fireAcceptedShot(shortcutMatch, raw, null, { shortcutFrom: raw.trim() });
       return;
     }
 
-    // 2b. Natural shorthand implied by the prompt (e.g. "hubble" -> "Hubble Space Telescope",
-    //     "butterfly" -> "Butterfly stroke", "sahara" -> "Sahara Desert"). Only when unambiguous!
+    // Natural shorthand implied by the prompt (e.g. "hubble" -> "Hubble Space Telescope")
     const impliedMatch = findPromptImpliedMatch(normalized, q);
     if (impliedMatch) {
       await fireAcceptedShot(impliedMatch, raw, null, { shortcutFrom: raw.trim() });
       return;
     }
 
-    // 3. Pressing Enter a second time while a suggestion is active accepts & shoots it
+    // Pressing Enter a second time while a suggestion is active accepts & shoots it
     const alreadyOfferedSame = state.pendingSuggestion && normalizeText(state.pendingSuggestion.rawInput) === normalized;
     if (alreadyOfferedSame) {
       const { item, rawInput } = state.pendingSuggestion;
@@ -1810,7 +1986,7 @@
       return;
     }
 
-    // 4. Safe fuzzy typo match (never turns one real answer into another!)
+    // Safe fuzzy typo match (never turns one real answer into another!)
     const typo = findTypoMatch(raw, q);
     if (typo) {
       if (typo.autoFix) {
@@ -1824,17 +2000,10 @@
       return;
     }
 
-    // 5. Optional Vercel AI Referee for unlisted answers (judges fame tier 10m-1000m; cached forever locally!)
-    if (cachedAi && cachedAi.accepted === false) {
-      // Previously rejected by Gemini — don't waste another API call
-      logMissedAnswer(q, raw);
-      clearSuggestion();
-      showInlineFeedback(cachedAi.reason || "Incorrect — try another answer, or Skip.");
-      els.answerInput.focus();
-      return;
-    }
-    if (state.aiAvailable !== false && normalized.length >= 2) {
+    // Secondary AI check if we weren't in AI-First mode
+    if (!useAiFirst && state.mpAiMode !== "offline" && state.aiAvailable !== false && normalized.length >= 2) {
       state.isCheckingAi = true;
+      state.timerPausedForAi = true;
       els.btnShoot.disabled = true;
       els.btnShoot.textContent = "Checking…";
       showCheckingFeedback("Checking with AI referee…");
@@ -1845,6 +2014,7 @@
         || !state.roundQuestions[state.currentIndex]
         || state.roundQuestions[state.currentIndex].id !== q.id;
       state.isCheckingAi = false;
+      state.timerPausedForAi = false;
       if (stale) return;
       els.btnShoot.disabled = false;
       els.btnShoot.textContent = "Launch";
@@ -1876,7 +2046,7 @@
       clearFeedback();
     }
 
-    // 6. Log miss locally for review + instant shake feedback (no dead-arrow animation)
+    // Log miss locally for review + instant shake feedback (no dead-arrow animation)
     logMissedAnswer(q, raw);
     clearSuggestion();
     showInlineFeedback("Incorrect — try another answer, or Skip.");
@@ -1886,6 +2056,7 @@
   function handleSkip() {
     if (state.awaitingNext || state.isAnimatingShot || state.isAdvancingTimeout) return;
     state.isCheckingAi = false;
+    state.timerPausedForAi = false;
     els.btnShoot.textContent = "Launch";
     stopTimer();
     clearFeedback();
@@ -1903,18 +2074,29 @@
     });
 
     presentResult({ mode: "skip", tier: null, distance: 0, matchedDisplay: "", rawInput: "" });
-    if (state.mpActive && window.LONGSHOT_MP && window.LONGSHOT_MP.onLocalResult) {
+    if (state.mpActive && !state.mpHasSubmittedCurrent && window.LONGSHOT_MP && window.LONGSHOT_MP.onLocalResult) {
+      state.mpHasSubmittedCurrent = true;
       els.btnNext.classList.add("hidden");
       window.LONGSHOT_MP.onLocalResult({ mode: "skip", tier: null, display: "", distance: 0 });
-    } else {
+    } else if (!state.mpActive) {
       els.btnNext.classList.remove("hidden");
     }
   }
 
   function handleTimeUp() {
-    if (state.awaitingNext || state.isAnimatingShot || state.isAdvancingTimeout) return;
+    if (state.awaitingNext || state.isAnimatingShot || state.isAdvancingTimeout || state.mpHasSubmittedCurrent) return;
+    if (state.isCheckingAi) {
+      // Wait gently while Gemini finishes judging this player's last-second shot!
+      window.setTimeout(() => {
+        if (!state.awaitingNext && !state.isAnimatingShot && !state.mpHasSubmittedCurrent && state.timerRemainingMs <= 0) {
+          handleTimeUp();
+        }
+      }, 350);
+      return;
+    }
     state.isAdvancingTimeout = true;
     state.isCheckingAi = false;
+    state.timerPausedForAi = false;
     els.btnShoot.textContent = "Launch";
     clearFeedback();
     clearSuggestion();
@@ -1937,6 +2119,7 @@
     els.timeoutToast.classList.remove("hidden");
 
     if (state.mpActive && window.LONGSHOT_MP && window.LONGSHOT_MP.onLocalResult) {
+      state.mpHasSubmittedCurrent = true;
       els.btnNext.classList.add("hidden");
       window.setTimeout(() => els.timeoutToast.classList.add("hidden"), 950);
       window.LONGSHOT_MP.onLocalResult({ mode: "timeout", tier: null, display: "", distance: 0 });
@@ -2592,6 +2775,53 @@
     });
   }
 
+  // Helper for synchronized exact-second multiplayer countdown before each question
+  function beginMpSyncWindow(roundStartsAt, roundEndsAt, onGo) {
+    stopMpSyncCountdown();
+    state.mpRoundStartsAt = Number(roundStartsAt) || 0;
+    state.mpRoundEndsAt = Number(roundEndsAt) || 0;
+    const ov = document.getElementById("mp-sync-overlay");
+    const lbl = document.getElementById("mp-sync-label");
+    const num = document.getElementById("mp-sync-num");
+    const serverEst = Date.now() + state.mpClockOffsetMs;
+    const remainMs = state.mpRoundStartsAt - serverEst;
+
+    if (!state.mpRoundStartsAt || remainMs <= 120) {
+      if (ov) ov.classList.add("hidden");
+      onGo();
+      return;
+    }
+
+    stopTimer();
+    els.answerInput.disabled = true;
+    els.btnShoot.disabled = true;
+    els.btnSkip.disabled = true;
+    if (ov) ov.classList.remove("hidden");
+    let lastBeep = -1;
+
+    const tickSync = () => {
+      if (!state.mpActive) {
+        stopMpSyncCountdown();
+        return;
+      }
+      const left = state.mpRoundStartsAt - (Date.now() + state.mpClockOffsetMs);
+      if (left <= 0) {
+        stopMpSyncCountdown();
+        onGo();
+        return;
+      }
+      const sec = Math.max(1, Math.ceil(left / 1000));
+      if (lbl) lbl.textContent = sec === 1 ? "Draw!" : "Get Ready";
+      if (num) num.textContent = String(sec);
+      if (sec !== lastBeep) {
+        lastBeep = sec;
+        if (window.LONGSHOT_SFX && window.LONGSHOT_SFX.tick) window.LONGSHOT_SFX.tick(sec + 2);
+      }
+      state.mpSyncRaf = requestAnimationFrame(tickSync);
+    };
+    state.mpSyncRaf = requestAnimationFrame(tickSync);
+  }
+
   // Expose clean bridge for multiplayer.js (zero duplication of trivia/canvas/audio logic!)
   window.LONGSHOT_MP_BRIDGE = {
     getProfile() {
@@ -2607,16 +2837,43 @@
     },
     formatMeters,
     buildMiniArrowSvg,
-    async pickQuestionIds(theme, difficulty, count) {
-      const wantTheme = theme || "General Knowledge";
-      if (wantTheme === MIXED_THEME) {
-        await Promise.all(state.themes.map((t) => ensureThemeLoaded(t)));
-      } else {
-        await ensureThemeLoaded(wantTheme);
+    isAnimatingShot() {
+      return Boolean(state.isAnimatingShot);
+    },
+    async preloadLite() {
+      try { await ensureLiteLoaded(); } catch { /* fallback handled on start */ }
+    },
+    syncClockAndBounds(serverNow, roundStartsAt, roundEndsAt) {
+      if (typeof serverNow === "number" && serverNow > 0) {
+        const sample = serverNow - Date.now();
+        state.mpClockOffsetMs = state.mpClockOffsetMs === 0
+          ? sample
+          : (state.mpClockOffsetMs * 0.65) + (sample * 0.35);
       }
-      const source = wantTheme === MIXED_THEME
-        ? state.allQuestions
-        : (state.questionsByTheme.get(wantTheme) || []);
+      if (typeof roundStartsAt === "number" && roundStartsAt > 0) {
+        state.mpRoundStartsAt = roundStartsAt;
+      }
+      if (typeof roundEndsAt === "number" && roundEndsAt > 0) {
+        state.mpRoundEndsAt = roundEndsAt;
+      }
+    },
+    async pickQuestionIds(theme, difficulty, count, aiMode = "ai-first") {
+      const wantTheme = theme || "General Knowledge";
+      let source = [];
+      if (aiMode !== "offline") {
+        await ensureLiteLoaded();
+        source = wantTheme === MIXED_THEME
+          ? (state.liteQuestions || [])
+          : (state.liteByTheme.get(wantTheme) || []);
+      } else {
+        if (wantTheme === MIXED_THEME) {
+          await Promise.all(state.themes.map((t) => ensureThemeLoaded(t)));
+          source = state.allQuestions;
+        } else {
+          await ensureThemeLoaded(wantTheme);
+          source = state.questionsByTheme.get(wantTheme) || [];
+        }
+      }
       let pool = source.filter((q) => q.difficulty === difficulty);
       if (pool.length < count) pool = [...source];
       const shuffled = [...pool];
@@ -2626,21 +2883,30 @@
       }
       return shuffled.slice(0, Math.min(count, shuffled.length)).map((q) => q.id);
     },
-    async startMultiplayerRound({ theme, difficulty, timerSec, questionIds, qIndex, totalScore }) {
+    async startMultiplayerRound({ theme, difficulty, timerSec, aiMode, questionIds, qIndex, totalScore, serverNow, roundStartsAt, roundEndsAt }) {
       const wantTheme = theme || "General Knowledge";
-      if (wantTheme === MIXED_THEME) {
-        await Promise.all(state.themes.map((t) => ensureThemeLoaded(t)));
+      const wantAiMode = aiMode === "offline" ? "offline" : "ai-first";
+      let byId = new Map();
+      if (wantAiMode !== "offline") {
+        await ensureLiteLoaded();
+        byId = state.liteById;
       } else {
-        await ensureThemeLoaded(wantTheme);
+        if (wantTheme === MIXED_THEME) {
+          await Promise.all(state.themes.map((t) => ensureThemeLoaded(t)));
+          byId = new Map(state.allQuestions.map((q) => [q.id, q]));
+        } else {
+          await ensureThemeLoaded(wantTheme);
+          byId = new Map((state.questionsByTheme.get(wantTheme) || []).map((q) => [q.id, q]));
+        }
       }
-      const source = wantTheme === MIXED_THEME
-        ? state.allQuestions
-        : (state.questionsByTheme.get(wantTheme) || []);
-      const byId = new Map(source.map((q) => [q.id, q]));
       const roundQs = (questionIds || []).map((id) => byId.get(id)).filter(Boolean);
       if (!roundQs.length) throw new Error("Could not load room questions.");
 
       state.mpActive = true;
+      state.mpAiMode = wantAiMode;
+      state.mpHasSubmittedCurrent = false;
+      this.syncClockAndBounds(serverNow, roundStartsAt, roundEndsAt);
+
       state.selectedTheme = wantTheme;
       state.selectedDifficulty = difficulty || "easy";
       state.timerSec = Math.max(10, Math.min(60, Number(timerSec) || 25));
@@ -2652,6 +2918,8 @@
       state.awaitingNext = false;
       state.isAnimatingShot = false;
       state.isAdvancingTimeout = false;
+      state.isCheckingAi = false;
+      state.timerPausedForAi = false;
 
       els.hudTheme.textContent = `${wantTheme} · ${capitalize(state.selectedDifficulty)}`;
       if (window.LONGSHOT_SFX) {
@@ -2668,20 +2936,31 @@
       renderCurrentQuestion();
       if (els.btnNext) els.btnNext.classList.add("hidden");
       showScreen(els.screenPlay);
-      els.answerInput.focus();
+
+      beginMpSyncWindow(roundStartsAt, roundEndsAt, () => {
+        els.answerInput.disabled = false;
+        els.btnShoot.disabled = false;
+        els.btnSkip.disabled = false;
+        startTimer();
+        els.answerInput.focus();
+      });
     },
-    async syncMultiplayerQuestion({ qIndex, totalScore }) {
+    async syncMultiplayerQuestion({ qIndex, totalScore, serverNow, roundStartsAt, roundEndsAt }) {
       if (!state.mpActive) return;
       state.totalDistance = Number(totalScore) || state.totalDistance;
       state.currentIndex = Math.max(0, Math.min(state.roundQuestions.length - 1, Number(qIndex) || 0));
       state.awaitingNext = false;
       state.isAdvancingTimeout = false;
+      state.isCheckingAi = false;
+      state.timerPausedForAi = false;
+      state.mpHasSubmittedCurrent = false;
+      this.syncClockAndBounds(serverNow, roundStartsAt, roundEndsAt);
+
       els.resultPanel.classList.add("hidden");
       els.timeoutToast.classList.add("hidden");
+      // Non-blocking archer relocate so player sees question instantly!
       if (state.engine && state.engine.relocateArcher) {
-        state.isAnimatingShot = true;
-        await state.engine.relocateArcher();
-        state.isAnimatingShot = false;
+        state.engine.relocateArcher().catch(() => {});
       }
       if (state.engine && state.engine.setQuiver) {
         state.engine.setQuiver(state.roundQuestions.length - state.currentIndex, state.roundQuestions.length);
@@ -2689,7 +2968,14 @@
       updateMeter();
       renderCurrentQuestion();
       if (els.btnNext) els.btnNext.classList.add("hidden");
-      els.answerInput.focus();
+
+      beginMpSyncWindow(roundStartsAt, roundEndsAt, () => {
+        els.answerInput.disabled = false;
+        els.btnShoot.disabled = false;
+        els.btnSkip.disabled = false;
+        startTimer();
+        els.answerInput.focus();
+      });
     },
     setPlayerTotal(total) {
       state.totalDistance = Number(total) || 0;
@@ -2701,6 +2987,10 @@
     },
     exitMultiplayerToMenu() {
       state.mpActive = false;
+      state.mpHasSubmittedCurrent = false;
+      state.mpRoundStartsAt = 0;
+      state.mpRoundEndsAt = 0;
+      stopMpSyncCountdown();
       stopTimer();
       returnToStart();
     },

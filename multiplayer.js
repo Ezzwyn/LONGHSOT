@@ -1,14 +1,18 @@
 /* ==========================================================================
-   Longshot — Live Multiplayer Rooms Client (Up to 12 Players)
-   Talks to /api/room (Upstash Redis REST) via smart 1.8 s polling.
-   Reuses existing avatars, streaks, sound effects, canvas & matching!
+   Longshot — Live Multiplayer Rooms Client v2 (Up to 12 Players)
+   - Preloads tiny 125 KB questions-lite.json on modal open / lobby entry
+   - Exact-second server-clock sync (serverNow / roundStartsAt / roundEndsAt)
+   - Adaptive polling (1.0 s in lobby/countdown/waiting, 2.2 s while thinking)
+   - Lets your own arrow animation finish before popping the Reveal modal!
+   - Supports host-selectable Equal vs Split AND AI-First vs Offline Referee!
    ========================================================================== */
 
 (() => {
   "use strict";
 
   const PID_KEY = "longshot-mp-pid-v1";
-  const POLL_MS = 1800;
+  const POLL_FAST_MS = 1000;
+  const POLL_NORMAL_MS = 2200;
 
   let playerId = "";
   try {
@@ -22,12 +26,15 @@
   }
 
   let currentRoom = null;
-  let pollTimer = null;
+  let pollTimeout = null;
   let activeCreateDupRule = "equal";
+  let activeCreateAiMode = "ai-first";
   let lastStartedKey = "";
   let lastShownQIdx = -1;
   let lastRevealKey = "";
   let lastFinishedKey = "";
+  let pendingRevealWait = false;
+  let lastClockOffsetMs = 0;
 
   const els = {
     btnOpen: document.getElementById("btn-open-mp"),
@@ -45,6 +52,7 @@
     createCount: document.getElementById("mp-create-count"),
     createTimer: document.getElementById("mp-create-timer"),
     ruleBtns: Array.from(document.querySelectorAll(".mp-rule-btn")),
+    aiBtns: Array.from(document.querySelectorAll(".mp-ai-btn")),
     lobbyRuleRow: document.getElementById("mp-host-rule-row"),
     lobbyRuleBtns: Array.from(document.querySelectorAll(".mp-lobby-rule-btn")),
     btnCreate: document.getElementById("btn-mp-create"),
@@ -95,6 +103,9 @@
   function ruleText(rule) {
     return rule === "split" ? "Split points" : "Equal points";
   }
+  function aiText(aiMode) {
+    return aiMode === "offline" ? "Offline list" : "AI Referee";
+  }
   function switchTab(which) {
     const isCreate = which === "create";
     els.tabCreate.classList.toggle("is-active", isCreate);
@@ -121,23 +132,56 @@
     return { ok: res.ok, status: res.status, data };
   }
 
+  function nextPollDelay(room) {
+    if (!room) return POLL_NORMAL_MS;
+    if (room.phase === "lobby") return POLL_FAST_MS;
+    if (room.phase === "reveal") return POLL_FAST_MS;
+    if (room.phase === "playing") {
+      const me = room.players.find((p) => p.id === playerId);
+      if (me && me.locked) return POLL_FAST_MS;
+      const endsAt = room.roundEndsAt || 0;
+      if (endsAt && (Date.now() + lastClockOffsetMs) >= endsAt - 4000) return POLL_FAST_MS;
+      return POLL_NORMAL_MS;
+    }
+    return 3500;
+  }
+
   function stopPolling() {
-    if (pollTimer !== null) {
-      window.clearInterval(pollTimer);
-      pollTimer = null;
+    if (pollTimeout !== null) {
+      window.clearTimeout(pollTimeout);
+      pollTimeout = null;
     }
   }
-  function startPolling() {
+
+  function scheduleNextPoll() {
     stopPolling();
     if (!currentRoom) return;
-    pollTimer = window.setInterval(async () => {
-      if (!currentRoom || document.hidden) return;
+    const delay = nextPollDelay(currentRoom);
+    pollTimeout = window.setTimeout(async () => {
+      if (!currentRoom) return;
+      if (document.hidden) {
+        scheduleNextPoll();
+        return;
+      }
       const r = await apiGet(`code=${encodeURIComponent(currentRoom.code)}&pid=${encodeURIComponent(playerId)}`);
       if (r.ok && r.data && r.data.room) {
-        applyRoomState(r.data.room);
+        await applyRoomState(r.data.room);
       }
-    }, POLL_MS);
+      scheduleNextPoll();
+    }, delay);
   }
+
+  function startPolling() {
+    scheduleNextPoll();
+  }
+
+  document.addEventListener("visibilitychange", async () => {
+    if (!document.hidden && currentRoom) {
+      const r = await apiGet(`code=${encodeURIComponent(currentRoom.code)}&pid=${encodeURIComponent(playerId)}`);
+      if (r.ok && r.data && r.data.room) await applyRoomState(r.data.room);
+      scheduleNextPoll();
+    }
+  });
 
   function renderLobby(room) {
     const isHost = room.hostId === playerId;
@@ -146,7 +190,7 @@
     els.modal.classList.remove("hidden");
     els.lobbyCode.textContent = room.code;
     const s = room.settings;
-    els.lobbySummary.textContent = `${s.theme} · ${s.difficulty.toUpperCase()} · ${s.questionCount} Q · ${s.timerSec}s · ${ruleText(s.dupRule)}`;
+    els.lobbySummary.textContent = `${s.theme} · ${s.difficulty.toUpperCase()} · ${s.questionCount} Q · ${s.timerSec}s · ${ruleText(s.dupRule)} · ${aiText(s.aiMode)}`;
     els.playerCount.textContent = `${room.players.length} / ${room.maxPlayers || 12}`;
 
     els.lobbyRuleRow.classList.toggle("hidden", !isHost);
@@ -164,6 +208,9 @@
 
     els.btnStart.classList.toggle("hidden", !isHost);
     els.waitHost.classList.toggle("hidden", isHost);
+
+    // Preload compact question list while waiting in lobby so Start is instantaneous!
+    if (bridge() && bridge().preloadLite) bridge().preloadLite();
   }
 
   function updateHudBar(room) {
@@ -173,11 +220,11 @@
     }
     els.hudBar.classList.remove("hidden");
     els.hudCode.textContent = `ROOM · ${room.code}`;
-    els.hudRule.textContent = ruleText(room.settings.dupRule);
+    els.hudRule.textContent = `${ruleText(room.settings.dupRule)} · ${aiText(room.settings.aiMode)}`;
     els.hudLocked.textContent = `${room.lockedCount} / ${room.players.length} locked in`;
   }
 
-  function renderReveal(room) {
+  function showRevealNow(room) {
     const rev = room.reveal;
     if (!rev) return;
     const isHost = room.hostId === playerId;
@@ -217,6 +264,25 @@
     els.revealWait.classList.toggle("hidden", isHost);
   }
 
+  function renderRevealPolitely(room) {
+    // Let the player finish watching their own arrow hit the target before popping Reveal!
+    if (bridge() && bridge().isAnimatingShot && bridge().isAnimatingShot()) {
+      if (pendingRevealWait) return;
+      pendingRevealWait = true;
+      const started = Date.now();
+      const waitTimer = window.setInterval(() => {
+        const stillFlying = bridge() && bridge().isAnimatingShot && bridge().isAnimatingShot();
+        if (!stillFlying || Date.now() - started > 3800 || !currentRoom || currentRoom.phase !== "reveal") {
+          window.clearInterval(waitTimer);
+          pendingRevealWait = false;
+          if (currentRoom && currentRoom.phase === "reveal") showRevealNow(currentRoom);
+        }
+      }, 120);
+      return;
+    }
+    showRevealNow(room);
+  }
+
   function renderPodium(room) {
     const isHost = room.hostId === playerId;
     els.revealModal.classList.add("hidden");
@@ -251,7 +317,13 @@
 
   async function applyRoomState(room) {
     currentRoom = room;
+    if (typeof room.serverNow === "number" && room.serverNow > 0) {
+      lastClockOffsetMs = room.serverNow - Date.now();
+    }
     updateHudBar(room);
+    if (bridge() && bridge().syncClockAndBounds) {
+      bridge().syncClockAndBounds(room.serverNow, room.roundStartsAt, room.roundEndsAt);
+    }
     const me = room.players.find((p) => p.id === playerId);
     const myScore = me ? me.score : 0;
 
@@ -267,7 +339,7 @@
       els.revealModal.classList.add("hidden");
       els.podiumModal.classList.add("hidden");
 
-      const startKey = `${room.code}:${(room.questionIds || []).join(",")}`;
+      const startKey = `${room.code}:${room.roundEpoch || 1}:${(room.questionIds || []).join(",")}`;
       if (lastStartedKey !== startKey) {
         lastStartedKey = startKey;
         lastShownQIdx = room.qIndex;
@@ -278,24 +350,36 @@
             theme: room.settings.theme,
             difficulty: room.settings.difficulty,
             timerSec: room.settings.timerSec,
+            aiMode: room.settings.aiMode,
             questionIds: room.questionIds,
             qIndex: room.qIndex,
             totalScore: myScore,
+            serverNow: room.serverNow,
+            roundStartsAt: room.roundStartsAt,
+            roundEndsAt: room.roundEndsAt,
           }).catch(() => {});
         }
       } else if (room.qIndex !== lastShownQIdx) {
         lastShownQIdx = room.qIndex;
-        if (bridge()) await bridge().syncMultiplayerQuestion({ qIndex: room.qIndex, totalScore: myScore });
+        if (bridge()) {
+          await bridge().syncMultiplayerQuestion({
+            qIndex: room.qIndex,
+            totalScore: myScore,
+            serverNow: room.serverNow,
+            roundStartsAt: room.roundStartsAt,
+            roundEndsAt: room.roundEndsAt,
+          });
+        }
       }
       return;
     }
 
     if (room.phase === "reveal") {
-      const rKey = `${room.code}:${room.qIndex}`;
+      const rKey = `${room.code}:${room.roundEpoch || 1}:${room.qIndex}`;
       if (bridge()) bridge().setPlayerTotal(myScore);
       if (lastRevealKey !== rKey) {
         lastRevealKey = rKey;
-        renderReveal(room);
+        renderRevealPolitely(room);
       } else {
         const isHost = room.hostId === playerId;
         els.btnNext.classList.toggle("hidden", !isHost);
@@ -305,7 +389,7 @@
     }
 
     if (room.phase === "finished") {
-      const fKey = `${room.code}:${room.historyCount}`;
+      const fKey = `${room.code}:${room.roundEpoch || 1}:${room.historyCount}`;
       if (lastFinishedKey !== fKey) {
         lastFinishedKey = fKey;
         renderPodium(room);
@@ -321,6 +405,8 @@
     els.lobbyView.classList.add("hidden");
     switchTab(defaultTab);
     if (prefillCode && els.joinCode) els.joinCode.value = prefillCode.toUpperCase();
+    // Immediately warm up tiny question index in background
+    if (bridge() && bridge().preloadLite) bridge().preloadLite();
 
     const h = await apiGet("health=1");
     if (!h.ok || !h.data || !h.data.configured) {
@@ -331,7 +417,7 @@
   }
 
   async function createRoom() {
-    setBanner("");
+    setBanner("Creating room…");
     const prof = bridge() ? bridge().getProfile() : { name: "Archer", avatar: "ranger", streak: "fire" };
     els.btnCreate.disabled = true;
     try {
@@ -346,12 +432,14 @@
           questionCount: Number(els.createCount.value),
           timerSec: Number(els.createTimer.value),
           dupRule: activeCreateDupRule,
+          aiMode: activeCreateAiMode,
         },
       });
       if (!res.ok) {
         setBanner(res.data?.error || "Could not create room.");
         return;
       }
+      setBanner("");
       lastStartedKey = ""; lastShownQIdx = -1; lastRevealKey = ""; lastFinishedKey = "";
       currentRoom = res.data.room;
       renderLobby(currentRoom);
@@ -362,7 +450,7 @@
   }
 
   async function joinRoom() {
-    setBanner("");
+    setBanner("Entering room…");
     const code = (els.joinCode.value || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
     if (code.length < 4) { setBanner("Please enter a valid 6-letter room code."); return; }
     const prof = bridge() ? bridge().getProfile() : { name: "Archer", avatar: "ranger", streak: "fire" };
@@ -379,6 +467,7 @@
         setBanner(res.data?.error || "Could not join room.");
         return;
       }
+      setBanner("");
       lastStartedKey = ""; lastShownQIdx = -1; lastRevealKey = ""; lastFinishedKey = "";
       currentRoom = res.data.room;
       await applyRoomState(currentRoom);
@@ -398,9 +487,9 @@
     if (!currentRoom || !bridge()) return;
     const s = currentRoom.settings;
     const btn = isRematch ? els.btnRematch : els.btnStart;
-    if (btn) btn.disabled = true;
+    if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
     try {
-      const qIds = await bridge().pickQuestionIds(s.theme, s.difficulty, s.questionCount);
+      const qIds = await bridge().pickQuestionIds(s.theme, s.difficulty, s.questionCount, s.aiMode);
       const res = await apiPost({
         action: isRematch ? "rematch" : "start",
         code: currentRoom.code,
@@ -410,9 +499,8 @@
         setBanner(res.data?.error || "Could not start match.");
         return;
       }
-      // Also stash full IDs on server response? Load via startMultiplayerRound right away:
       currentRoom = res.data.room;
-      lastStartedKey = `${currentRoom.code}:${(currentRoom.questionIds || qIds).join(",")}`;
+      lastStartedKey = `${currentRoom.code}:${currentRoom.roundEpoch || 1}:${(currentRoom.questionIds || qIds).join(",")}`;
       lastShownQIdx = 0;
       lastRevealKey = "";
       lastFinishedKey = "";
@@ -424,12 +512,17 @@
         theme: s.theme,
         difficulty: s.difficulty,
         timerSec: s.timerSec,
+        aiMode: s.aiMode,
         questionIds: qIds,
         qIndex: 0,
         totalScore: 0,
+        serverNow: currentRoom.serverNow,
+        roundStartsAt: currentRoom.roundStartsAt,
+        roundEndsAt: currentRoom.roundEndsAt,
       });
+      scheduleNextPoll();
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) { btn.disabled = false; btn.textContent = isRematch ? "Play Again" : "Start Match"; }
     }
   }
 
@@ -446,14 +539,21 @@
     });
     if (res.ok && res.data?.room) {
       await applyRoomState(res.data.room);
+      scheduleNextPoll();
     }
   }
 
   async function advanceRoom() {
     if (!currentRoom) return;
-    const res = await apiPost({ action: "advance", code: currentRoom.code });
-    if (res.ok && res.data?.room) {
-      await applyRoomState(res.data.room);
+    els.btnNext.disabled = true;
+    try {
+      const res = await apiPost({ action: "advance", code: currentRoom.code });
+      if (res.ok && res.data?.room) {
+        await applyRoomState(res.data.room);
+        scheduleNextPoll();
+      }
+    } finally {
+      els.btnNext.disabled = false;
     }
   }
 
@@ -462,6 +562,7 @@
     const old = currentRoom;
     currentRoom = null;
     lastStartedKey = ""; lastShownQIdx = -1; lastRevealKey = ""; lastFinishedKey = "";
+    pendingRevealWait = false;
     els.modal.classList.add("hidden");
     els.revealModal.classList.add("hidden");
     els.podiumModal.classList.add("hidden");
@@ -481,6 +582,10 @@
   els.ruleBtns.forEach((b) => b.addEventListener("click", () => {
     activeCreateDupRule = b.dataset.dup === "split" ? "split" : "equal";
     els.ruleBtns.forEach((x) => x.classList.toggle("is-active", x === b));
+  }));
+  els.aiBtns.forEach((b) => b.addEventListener("click", () => {
+    activeCreateAiMode = b.dataset.ai === "offline" ? "offline" : "ai-first";
+    els.aiBtns.forEach((x) => x.classList.toggle("is-active", x === b));
   }));
   els.lobbyRuleBtns.forEach((b) => b.addEventListener("click", () => updateLobbyDupRule(b.dataset.dup)));
   if (els.btnCreate) els.btnCreate.addEventListener("click", createRoom);
