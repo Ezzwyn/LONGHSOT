@@ -17,7 +17,7 @@ const MODEL = "gemini-3.5-flash-lite";
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 15;
 const MAX_CACHE_ENTRIES = 5000;
-const JUDGE_TIMEOUT_MS = 4500;
+const JUDGE_TIMEOUT_MS = 6500;
 const TIER_DISTANCES = {
   practice: 10,
   meadow: 100,
@@ -76,8 +76,12 @@ function cacheSet(key, value) {
    Upstash Redis REST helpers (permanent global shared memory!)
 ------------------------------------------------------------------ */
 function getRedisConfig() {
-  const url = String(process.env.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/+$/, "");
-  const token = String(process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+  const url = String(
+    process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || ""
+  ).trim().replace(/\/+$/, "");
+  const token = String(
+    process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || ""
+  ).trim();
   return url && token ? { url, token } : null;
 }
 
@@ -150,6 +154,7 @@ export default async function handler(req, res) {
   if (!apiKey) {
     return res.status(503).json({
       available: false,
+      unconfigured: true,
       accepted: false,
       reason: "AI referee is not configured on this server.",
     });
@@ -272,10 +277,14 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "public, s-maxage=2592000, stale-while-revalidate=86400");
     return res.status(200).json({ ...result, cached: false, source: "gemini" });
   } catch (err) {
+    const isTimeout = err?.message === "AI referee timeout";
     return res.status(503).json({
-      available: false,
+      available: true,
+      transient: true,
       accepted: false,
-      reason: err?.message === "AI referee timeout" ? "AI referee timed out." : "AI referee temporarily unavailable.",
+      reason: isTimeout
+        ? "AI check timed out — please try again."
+        : "AI referee is busy — please try again.",
     });
   }
 }
