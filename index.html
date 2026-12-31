@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="Longshot is a 2D rare-answer archery trivia game. The rarer your answer, the farther your arrow flies across a darkening horizon." />
+  <meta name="theme-color" content="#C2E4E6" id="theme-color-meta" />
+  <title>Longshot — Rare-Answer Archery Trivia</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-stage="0" data-streak="fire" data-ui="light">
+  <!-- Full-Screen 2D Horizontal Archery World -->
+  <canvas id="range-canvas" class="range-canvas" aria-hidden="true"></canvas>
+
+  <!-- Global Music + Sound + Light/Dark Mode Toggles (Top-Right) -->
+  <button id="btn-music-toggle" type="button" class="music-toggle" aria-label="Toggle background music" title="Mute / Unmute background music">
+    <span id="music-toggle-icon" aria-hidden="true">🎵</span>
+  </button>
+  <button id="btn-sound-toggle" type="button" class="sound-toggle" aria-label="Toggle sound effects" title="Mute / Unmute sound effects">
+    <span id="sound-toggle-icon" aria-hidden="true">🔊</span>
+  </button>
+  <button id="btn-ui-mode" type="button" class="ui-mode-toggle" aria-label="Toggle dark mode" title="Switch Light / Dark mode">
+    <span id="ui-mode-icon" aria-hidden="true">🌙</span>
+  </button>
+
+  <!-- Live Shot Metre Counter (shown only while the arrow travels & lands) -->
+  <div id="flight-counter" class="flight-counter hidden" aria-live="off">
+    <span id="flight-counter-tier" class="flight-counter-tier">Yard</span>
+    <div class="flight-counter-num">
+      <span id="flight-counter-value">0</span><small>m</small>
+    </div>
+  </div>
+
+  <!-- Brief Time's Up Banner -->
+  <div id="timeout-toast" class="timeout-toast hidden" role="status" aria-live="assertive">
+    <strong>Time's up!</strong> <span>0 m — moving to the next shot…</span>
+  </div>
+
+  <main class="app-shell">
+    <!-- LOADING / ERROR -->
+    <section id="screen-loading" class="card screen-card center-card" aria-live="polite">
+      <div class="loading-emblem" aria-hidden="true">
+        <svg viewBox="0 0 80 80" width="52" height="52">
+          <circle cx="40" cy="40" r="28" fill="none" stroke="currentColor" stroke-width="3" opacity="0.24" />
+          <circle cx="40" cy="40" r="28" fill="none" stroke="currentColor" stroke-width="3" stroke-dasharray="48 128" stroke-linecap="round" class="spin-arc" />
+        </svg>
+      </div>
+      <p id="loading-text" class="subtitle">Stringing the bow and loading questions…</p>
+      <div id="load-error" class="load-error hidden" role="alert">
+        <p id="load-error-msg">Could not load trivia questions.</p>
+        <p class="hint-text">Run from a local web server or deploy to Vercel as a static site.</p>
+        <button id="btn-retry-load" type="button" class="btn btn-primary">Try Again</button>
+      </div>
+    </section>
+
+    <!-- START SCREEN -->
+    <section id="screen-start" class="screen hidden" aria-labelledby="app-title">
+      <div class="card hero-card">
+        <div class="profile-bar">
+          <button id="btn-open-avatars" type="button" class="profile-pill" aria-label="Change profile avatar">
+            <span id="profile-avatar-thumb" class="profile-avatar-thumb" aria-hidden="true"></span>
+            <span class="profile-pill-text">
+              <strong id="profile-name-label" class="profile-name-label">Archer</strong>
+              <span id="profile-avatar-sub" class="profile-avatar-sub">Forest Ranger · Change</span>
+            </span>
+          </button>
+        </div>
+
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 120 62" width="94" height="48" class="logo-svg">
+            <line x1="8" y1="36" x2="72" y2="29" class="logo-streak" stroke-width="6" stroke-linecap="round" opacity="0.45" />
+            <circle cx="96" cy="30" r="20" class="logo-target-outer" />
+            <circle cx="96" cy="30" r="12" class="logo-target-mid" />
+            <circle cx="96" cy="30" r="5" class="logo-target-core" />
+            <line x1="56" y1="31" x2="90" y2="30" class="logo-arrow" stroke-width="3" stroke-linecap="round" />
+            <polygon points="94,30 85,25 87,30 85,35" class="logo-arrowhead" />
+          </svg>
+        </div>
+
+        <h1 id="app-title" class="app-title">Longshot</h1>
+        <p class="hero-subtitle">Rare-answer archery trivia. Rarer answers fly farther toward the darkening horizon.</p>
+
+        <div class="rules-strip" aria-label="How to play">
+          <div class="rule-pill"><strong id="rule-count-pill">5–30</strong> arrows</div>
+          <div class="rule-pill"><strong id="rule-timer-pill">25 s</strong> per shot</div>
+          <div class="rule-pill"><strong>1,000 m</strong> max per shot</div>
+        </div>
+
+        <div class="tier-preview" aria-label="Target distances from most common to rarest">
+          <span class="tier-chip chip-practice">Yard <b>10 m</b></span>
+          <span class="tier-chip chip-meadow">Field <b>100 m</b></span>
+          <span class="tier-chip chip-glade">Canopy <b>200 m</b></span>
+          <span class="tier-chip chip-ridge">Summit <b>300 m</b></span>
+          <span class="tier-chip chip-cloud">Orbit <b>600 m</b></span>
+          <span class="tier-chip chip-horizon">Beyond <b>1,000 m</b></span>
+        </div>
+
+        <!-- Arrow Streak Selector -->
+        <fieldset class="streak-fieldset">
+          <legend class="section-label">1. Choose your arrow streak</legend>
+          <div id="streak-grid" class="streak-grid"></div>
+        </fieldset>
+
+        <!-- Question Count Selector (5 to 30, BEFORE choosing the theme) -->
+        <fieldset class="count-fieldset">
+          <legend class="section-label">2. Number of questions (5–30)</legend>
+          <div class="count-control-row">
+            <button id="btn-count-dec" type="button" class="count-step-btn" aria-label="Decrease question count">−</button>
+            <input id="count-slider" type="range" min="5" max="30" step="1" value="10" class="count-slider" aria-label="Number of questions" />
+            <button id="btn-count-inc" type="button" class="count-step-btn" aria-label="Increase question count">+</button>
+            <span id="count-value" class="count-value">10</span>
+          </div>
+          <div class="count-presets" aria-label="Quick question counts">
+            <button type="button" class="preset-pill" data-count="5">5</button>
+            <button type="button" class="preset-pill is-active" data-count="10">10</button>
+            <button type="button" class="preset-pill" data-count="15">15</button>
+            <button type="button" class="preset-pill" data-count="20">20</button>
+            <button type="button" class="preset-pill" data-count="25">25</button>
+            <button type="button" class="preset-pill" data-count="30">30</button>
+          </div>
+        </fieldset>
+
+        <!-- Timer Duration Selector (10s to 60s) -->
+        <fieldset class="count-fieldset">
+          <legend class="section-label">Time per question (10s–60s)</legend>
+          <div class="count-control-row">
+            <button id="btn-timer-dec" type="button" class="count-step-btn" aria-label="Decrease timer">−</button>
+            <input id="timer-slider" type="range" min="10" max="60" step="5" value="25" class="count-slider" aria-label="Seconds per question" />
+            <button id="btn-timer-inc" type="button" class="count-step-btn" aria-label="Increase timer">+</button>
+            <span id="timer-setting-value" class="count-value">25s</span>
+          </div>
+          <div class="count-presets" aria-label="Quick timer durations">
+            <button type="button" class="timer-preset-pill" data-timer="10">10s</button>
+            <button type="button" class="timer-preset-pill" data-timer="20">20s</button>
+            <button type="button" class="timer-preset-pill is-active" data-timer="25">25s</button>
+            <button type="button" class="timer-preset-pill" data-timer="40">40s</button>
+            <button type="button" class="timer-preset-pill" data-timer="60">60s</button>
+          </div>
+        </fieldset>
+
+        <!-- Theme Trigger Button (opens immersive 1-row-per-theme modal) -->
+        <div class="theme-fieldset">
+          <span class="section-label">3. Choose your theme</span>
+          <button id="btn-open-themes" type="button" class="theme-trigger-btn">
+            <span class="theme-trigger-left">
+              <span id="theme-trigger-icon" class="theme-trigger-icon" aria-hidden="true"></span>
+              <span>
+                <strong id="theme-trigger-name" class="theme-trigger-name">Tap to choose a theme</strong>
+                <span id="theme-trigger-sub" class="theme-trigger-sub">6 themes + Mixed Range</span>
+              </span>
+            </span>
+            <span class="theme-trigger-arrow" aria-hidden="true">Browse →</span>
+          </button>
+        </div>
+
+        <!-- Difficulty Selector (ONLY appears AFTER user picks a theme) -->
+        <fieldset id="difficulty-fieldset" class="difficulty-fieldset hidden">
+          <legend class="section-label">4. Choose your difficulty</legend>
+          <div id="difficulty-grid" class="difficulty-grid"></div>
+        </fieldset>
+
+        <div class="start-actions">
+          <p id="start-prompt-hint" class="start-prompt-hint">Select a theme above to unlock difficulty.</p>
+          <button id="btn-start" type="button" class="btn btn-primary btn-lg" disabled>
+            <span>Draw Bow</span>
+            <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M4 10h11M11 5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- PLAY SCREEN (Full-screen 2D canvas behind; only HUD & floating question box hover) -->
+    <section id="screen-play" class="screen screen-play hidden" aria-label="Trivia round">
+      <header class="play-hud card-glass">
+        <div class="hud-left">
+          <button id="btn-quit-home" type="button" class="icon-btn" aria-label="Back to start screen" title="Back to start">
+            <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M12.5 4.5L7 10l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <div>
+            <span id="hud-theme" class="hud-theme-label">Sports · Easy</span>
+            <span id="hud-progress" class="hud-progress">Arrow 1 of 10</span>
+          </div>
+        </div>
+        <div class="hud-right">
+          <span id="hud-stage-name" class="hud-stage-pill">Morning Mist</span>
+          <div class="hud-score">
+            <span id="hud-score-value" class="score-num">0</span>
+            <span class="score-unit">m</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Hovering Question Box (hides cleanly while arrow travels) -->
+      <div id="question-box" class="card floating-prompt">
+        <div class="prompt-meta">
+          <div class="meta-badges">
+            <span id="prompt-badge" class="prompt-badge">Sports</span>
+            <span id="prompt-diff-badge" class="diff-pill">Easy</span>
+          </div>
+          <div id="timer-badge" class="timer-badge" aria-label="Time remaining">
+            <svg viewBox="0 0 18 18" width="15" height="15" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9 5v4.2l2.6 1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <span id="timer-text">25s</span>
+          </div>
+        </div>
+
+        <div class="timer-track" aria-hidden="true">
+          <div id="timer-fill" class="timer-fill"></div>
+        </div>
+
+        <h2 id="question-text" class="question-text">Loading question…</h2>
+
+        <form id="answer-form" class="answer-form" novalidate>
+          <label for="answer-input" class="sr-only">Type your answer</label>
+          <div class="input-row">
+            <input
+              id="answer-input"
+              type="text"
+              class="answer-input"
+              placeholder="Type an answer…"
+              autocomplete="off"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+            />
+            <button id="btn-shoot" type="submit" class="btn btn-primary btn-shoot">Launch</button>
+          </div>
+          <div id="suggestion-box" class="suggestion-box hidden" role="status" aria-live="polite">
+            <span class="suggestion-label">Did you mean:</span>
+            <button id="btn-suggestion" type="button" class="suggestion-btn"></button>
+            <span class="suggestion-hint">Press Enter again to launch</span>
+            <button id="btn-suggestion-dismiss" type="button" class="suggestion-dismiss" aria-label="Dismiss suggestion">No</button>
+          </div>
+          <div class="form-footer">
+            <p id="feedback-msg" class="feedback-msg" role="status" aria-live="polite"></p>
+            <button id="btn-skip" type="button" class="btn btn-skip-pill">Skip</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Result Banner (shown after shot lands or skip — NO answer recommendations) -->
+      <div id="result-panel" class="card floating-result hidden" role="status" aria-live="polite">
+        <div class="result-top">
+          <span id="result-tier-badge" class="result-tier-badge">Field</span>
+          <span id="result-distance" class="result-distance">+100 m</span>
+        </div>
+        <p id="result-matched" class="result-matched"></p>
+        <button id="btn-next" type="button" class="btn btn-primary btn-lg next-btn">
+          <span id="btn-next-label">Next Shot</span>
+          <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M4 10h11M11 5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        </button>
+      </div>
+    </section>
+
+    <!-- END SCREEN (Aesthetic color styling + animated horizontal arrow rows) -->
+    <section id="screen-end" class="screen hidden" aria-labelledby="end-title">
+      <div class="card end-card">
+        <div class="end-aurora-bar" aria-hidden="true"></div>
+        <div class="end-profile-row">
+          <span id="end-avatar-thumb" class="end-avatar-thumb" aria-hidden="true"></span>
+          <strong id="end-player-name" class="end-player-name">Archer</strong>
+        </div>
+        <div class="end-badge-row">
+          <span id="end-theme-pill" class="hud-stage-pill">Sports · Easy</span>
+          <span id="end-new-best" class="new-best-pill hidden">New Best!</span>
+        </div>
+
+        <h2 id="end-title" class="end-title">Final Distance</h2>
+        <div class="end-score-display">
+          <span id="end-total" class="end-total-num">0</span>
+          <span id="end-total-max" class="end-total-max">m</span>
+        </div>
+        <p id="end-rank" class="end-rank">Morning Mist Archer</p>
+        <p id="end-best-note" class="end-best-note"></p>
+
+        <div class="highlights-grid">
+          <article class="highlight-box highlight-best">
+            <span class="highlight-label">Longest Shot</span>
+            <strong id="best-shot-answer">—</strong>
+            <span id="best-shot-detail" class="highlight-detail">—</span>
+          </article>
+          <article class="highlight-box highlight-weak">
+            <span class="highlight-label">Shortest Shot</span>
+            <strong id="weak-shot-answer">—</strong>
+            <span id="weak-shot-detail" class="highlight-detail">—</span>
+          </article>
+        </div>
+
+        <!-- Animated Arrow-Flight Summary Rows -->
+        <div class="flight-summary-card">
+          <div class="flight-summary-header">
+            <span class="flight-summary-title">Your Arrow Flight</span>
+            <span class="flight-summary-scale">0 m ─── 1,000 m</span>
+          </div>
+          <ol id="shot-log-list" class="shot-log-list"></ol>
+        </div>
+
+        <div class="end-actions">
+          <button id="btn-play-again" type="button" class="btn btn-primary btn-lg">Play Again</button>
+          <button id="btn-change-theme" type="button" class="btn btn-secondary btn-lg">Menu</button>
+          <button id="btn-share" type="button" class="btn btn-secondary btn-lg">
+            <span id="btn-share-label">Share</span>
+          </button>
+        </div>
+        <p id="share-status" class="share-status" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+  </main>
+
+  <!-- IMMERSIVE THEME PICKER MODAL (one theme per row, animated SVGs, unique fonts) -->
+  <div id="theme-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="theme-modal-title">
+    <div class="modal-sheet theme-modal-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="theme-modal-title" class="modal-title">Choose Your Range</h2>
+          <p class="modal-subtitle">Every theme has its own world, vibe &amp; typography</p>
+        </div>
+        <button id="btn-close-themes" type="button" class="icon-btn" aria-label="Close theme picker">✕</button>
+      </div>
+      <div id="theme-modal-list" class="theme-modal-list" role="radiogroup" aria-label="Trivia themes"></div>
+    </div>
+  </div>
+
+  <!-- CUSTOM SHARE MODAL (live poster preview, Screenshot PNG, Copy, WhatsApp, Instagram, Gmail) -->
+  <div id="share-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+    <div class="modal-sheet share-modal-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="share-modal-title" class="modal-title">Share Your Flight</h2>
+          <p class="modal-subtitle">Save a poster with all your arrow distances</p>
+        </div>
+        <button id="btn-close-share" type="button" class="icon-btn" aria-label="Close share dialog">✕</button>
+      </div>
+
+      <div class="share-poster-wrap">
+        <canvas id="share-poster-canvas" class="share-poster-canvas" width="900" height="1180" aria-label="Preview of your shareable score image"></canvas>
+      </div>
+
+      <div class="share-primary-actions">
+        <button id="btn-screenshot" type="button" class="btn btn-primary btn-lg">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>Screenshot</span>
+        </button>
+        <button id="btn-copy-share" type="button" class="btn btn-secondary btn-lg">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span id="btn-copy-share-label">Copy to Clipboard</span>
+        </button>
+      </div>
+
+      <div class="share-socials" aria-label="Share to social apps">
+        <button id="btn-share-whatsapp" type="button" class="social-btn social-whatsapp">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M20.5 3.5A11.8 11.8 0 0 0 12 0C5.4 0 0 5.4 0 12c0 2.1.5 4.2 1.6 6L0 24l6.2-1.6A12 12 0 0 0 12 24c6.6 0 12-5.4 12-12 0-3.2-1.2-6.2-3.5-8.5zM12 21.8c-1.8 0-3.6-.5-5.1-1.4l-.4-.2-3.7 1 1-3.6-.2-.4A9.8 9.8 0 0 1 2.2 12C2.2 6.6 6.6 2.2 12 2.2S21.8 6.6 21.8 12 17.4 21.8 12 21.8zm5.4-7.3c-.3-.1-1.7-.9-2-1-.3-.1-.5-.1-.7.2l-.9 1.1c-.2.2-.3.2-.6.1-1.6-.8-2.7-1.5-3.8-3.3-.3-.5.3-.5.8-1.5.1-.2 0-.4 0-.5l-.9-2.2c-.2-.5-.5-.5-.7-.5h-.6c-.2 0-.5.1-.8.4-.3.3-1.1 1-1.1 2.5s1.1 2.9 1.3 3.1c.2.2 2.2 3.3 5.3 4.6 2 .9 2.7.9 3.7.8.6-.1 1.7-.7 2-1.4.2-.7.2-1.3.1-1.4 0-.1-.3-.2-.6-.3z"/></svg>
+          <span>WhatsApp</span>
+        </button>
+        <button id="btn-share-instagram" type="button" class="social-btn social-instagram">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5"/><circle cx="12" cy="12" r="4.5"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor"/></svg>
+          <span>Instagram</span>
+        </button>
+        <button id="btn-share-gmail" type="button" class="social-btn social-gmail">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="22,6 12,13 2,6"/></svg>
+          <span>Gmail</span>
+        </button>
+      </div>
+      <p id="share-modal-status" class="share-modal-status" role="status" aria-live="polite"></p>
+    </div>
+  </div>
+
+  <!-- PROFILE & 25-AVATAR PICKER MODAL -->
+  <div id="avatar-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="avatar-modal-title">
+    <div class="modal-sheet avatar-modal-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="avatar-modal-title" class="modal-title">Your Archer Profile</h2>
+          <p class="modal-subtitle">Choose from 25 characters — all unlocked from the start</p>
+        </div>
+        <button id="btn-close-avatars" type="button" class="icon-btn" aria-label="Close avatar picker">✕</button>
+      </div>
+      <div class="profile-name-editor">
+        <label for="player-name-input" class="profile-name-caption">Display name (optional)</label>
+        <input id="player-name-input" type="text" class="profile-name-input" maxlength="18" placeholder="Archer" autocomplete="off" />
+      </div>
+      <div id="avatar-grid" class="avatar-grid" role="radiogroup" aria-label="Character avatars"></div>
+      <div class="audio-settings-row" aria-label="Audio volume settings">
+        <label class="audio-slider-label">
+          <span>Music</span>
+          <input id="slider-music-vol" type="range" min="0" max="100" step="5" value="70" />
+        </label>
+        <label class="audio-slider-label">
+          <span>Effects</span>
+          <input id="slider-sfx-vol" type="range" min="0" max="100" step="5" value="85" />
+        </label>
+      </div>
+      <div class="avatar-modal-footer">
+        <span id="avatar-selected-label" class="avatar-selected-label">Forest Ranger</span>
+        <div class="avatar-footer-actions">
+          <button id="btn-export-learned" type="button" class="btn-export-misses" title="Download Gemini-verified answers to merge permanently offline">Learned</button>
+          <button id="btn-export-misses" type="button" class="btn-export-misses" title="Download missed answers JSON for review">Miss Log</button>
+          <button id="btn-save-avatar" type="button" class="btn btn-primary">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- THEME POOL RESET NOTICE MODAL (shown before resetting seen IDs for a theme) -->
+  <div id="reset-pool-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reset-pool-title">
+    <div class="modal-sheet reset-modal-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="reset-pool-title" class="modal-title">Fresh Cycle Ready</h2>
+          <p id="reset-pool-msg" class="modal-subtitle">You've played every question in this theme.</p>
+        </div>
+      </div>
+      <div class="reset-modal-actions">
+        <button id="btn-reset-cancel" type="button" class="btn btn-secondary">Back</button>
+        <button id="btn-reset-confirm" type="button" class="btn btn-primary">Reset &amp; Play</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./avatars.js" defer></script>
+  <script src="./sound.js" defer></script>
+  <script src="./range2d.js" defer></script>
+  <script src="./app.js" defer></script>
+</body>
+</html>

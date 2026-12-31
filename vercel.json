@@ -1,0 +1,8 @@
+{
+  "cleanUrls": true,
+  "functions": {
+    "api/judge.js": {
+      "maxDuration": 10
+    }
+  }
+}

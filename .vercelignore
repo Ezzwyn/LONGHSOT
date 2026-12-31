@@ -1,0 +1,8 @@
+scripts/
+scripts/**
+questions.json
+DEPLOY-GUIDE.md
+*.log
+*.bak
+.DS_Store
+Thumbs.db
