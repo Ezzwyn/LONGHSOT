@@ -1595,7 +1595,7 @@
     function relocateArcher() {
       setCounter(false, 0, "");
       const hasValidTarget = Boolean(currentTarget && !currentTarget.isDud);
-      const destX = hasValidTarget ? currentTarget.x - 42 : archerX;
+      const destX = hasValidTarget ? currentTarget.x + 58 : archerX;
       const savedEmbedX = hasValidTarget ? currentTarget.x - targetRadius(currentTarget.tier) * 0.42 : 0;
       const moveDist = Math.abs(destX - archerX);
       // On Skip or Time's Up there is no target ahead — NEVER run in place!

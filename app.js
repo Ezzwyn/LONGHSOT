@@ -1567,6 +1567,7 @@
     state.aiPausedTotalMs = 0;
     state.aiPauseStartedMs = 0;
     state.mpActive = false;
+    document.body.classList.remove("is-multiplayer");
     state.mpHasSubmittedCurrent = false;
     stopMpSyncCountdown();
 
@@ -2591,6 +2592,7 @@
     applySkyStage(0);
     if (state.engine) state.engine.resetAll();
     state.mpActive = false;
+    document.body.classList.remove("is-multiplayer");
     if (els.btnNext) els.btnNext.classList.remove("hidden");
     document.body.classList.remove("has-combo");
     document.body.style.removeProperty("--biome-tint");
@@ -2948,6 +2950,7 @@
       saveSeenByTheme();
 
       state.mpActive = true;
+      document.body.classList.add("is-multiplayer");
       state.mpAiMode = wantAiMode;
       state.mpHasSubmittedCurrent = false;
       this.syncClockAndBounds(serverNow, roundStartsAt, roundEndsAt);
@@ -3039,6 +3042,7 @@
     },
     exitMultiplayerToMenu() {
       state.mpActive = false;
+      document.body.classList.remove("is-multiplayer");
       state.mpHasSubmittedCurrent = false;
       state.mpRoundStartsAt = 0;
       state.mpRoundEndsAt = 0;

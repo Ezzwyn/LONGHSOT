@@ -174,7 +174,7 @@ button, input { font: inherit; color: inherit; }
   pointer-events: none;
 }
 
-/* Live Shot Metre Counter (only during arrow flight/landing, clears top HUD) */
+/* Live Shot Metre Counter (only during arrow flight/landing, clears top HUD & MP bar!) */
 .flight-counter {
   position: fixed;
   top: max(106px, calc(env(safe-area-inset-top) + 92px));
@@ -194,6 +194,14 @@ button, input { font: inherit; color: inherit; }
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.3);
   pointer-events: none;
   animation: fadeDown 0.22s ease;
+}
+body.is-multiplayer .flight-counter {
+  top: max(162px, calc(env(safe-area-inset-top) + 148px));
+}
+@media (max-width: 520px) {
+  body.is-multiplayer .flight-counter {
+    top: max(192px, calc(env(safe-area-inset-top) + 178px));
+  }
 }
 
 .flight-counter-tier {
@@ -1905,7 +1913,7 @@ body.in-play-screen .ui-mode-toggle {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: 120;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2125,6 +2133,7 @@ body.in-play-screen .ui-mode-toggle {
   justify-content: center;
   flex-wrap: wrap;
   gap: 8px;
+  margin-top: 8px;
   padding: 6px 12px;
   border-radius: 999px;
   background: var(--surface);
@@ -2135,7 +2144,8 @@ body.in-play-screen .ui-mode-toggle {
   font-size: 0.78rem;
   font-weight: 700;
   color: var(--ink);
-  z-index: 20;
+  position: relative;
+  z-index: 32;
 }
 .mp-code-pill {
   font-family: var(--font-display);
@@ -2176,6 +2186,12 @@ body.in-play-screen .ui-mode-toggle {
   max-height: 88dvh;
   overflow-y: auto;
   position: relative;
+  background: #FBF9F4;
+}
+[data-ui="dark"] .mp-modal-sheet,
+[data-ui="dark"] .mp-reveal-sheet,
+[data-ui="dark"] .mp-podium-sheet {
+  background: #141C2E;
 }
 .mp-status-banner {
   margin: 0 0 12px;

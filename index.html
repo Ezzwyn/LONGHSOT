@@ -199,6 +199,14 @@
         </div>
       </header>
 
+      <!-- Multiplayer Live Room Bar (docked consistently right under top HUD, never hidden behind distance counter!) -->
+      <div id="mp-hud-bar" class="mp-hud-bar hidden" role="status" aria-live="polite">
+        <span id="mp-hud-code" class="mp-code-pill">ROOM · ------</span>
+        <span id="mp-hud-rule" class="mp-rule-pill">Equal points</span>
+        <span id="mp-hud-locked" class="mp-locked-pill">0 / 0 locked in</span>
+        <button id="btn-mp-leave-game" type="button" class="mp-leave-mini" title="Leave room">Leave</button>
+      </div>
+
       <!-- Hovering Question Box (hides cleanly while arrow travels) -->
       <div id="question-box" class="card floating-prompt">
         <div class="prompt-meta">
@@ -244,14 +252,6 @@
             <button id="btn-skip" type="button" class="btn btn-skip-pill">Skip</button>
           </div>
         </form>
-      </div>
-
-      <!-- Multiplayer Live Room Bar (shown only inside room matches) -->
-      <div id="mp-hud-bar" class="mp-hud-bar hidden" role="status" aria-live="polite">
-        <span id="mp-hud-code" class="mp-code-pill">ROOM · ------</span>
-        <span id="mp-hud-rule" class="mp-rule-pill">Equal points</span>
-        <span id="mp-hud-locked" class="mp-locked-pill">0 / 0 locked in</span>
-        <button id="btn-mp-leave-game" type="button" class="mp-leave-mini" title="Leave room">Leave</button>
       </div>
 
       <!-- Multiplayer Sync Countdown Overlay (exact-second shared start) -->
