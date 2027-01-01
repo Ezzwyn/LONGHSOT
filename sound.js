@@ -1,11 +1,15 @@
 /* ==========================================================================
-   Longshot — Evolving Generative Web Audio Engine (Zero Repetitive Loops!)
-   100% offline, zero external MP3 downloads, zero vibrating sine hums.
-   - 4 distinct chord progressions (A/B/C/D) per theme, rotated dynamically
-   - Fresh motif-based melodies generated live with breathing rests & phrasing
-   - Warm low-pass filtered echo delay for lush, soothing, non-fatiguing sound
-   - Smooth biome mood evolution (Meadow -> Forest -> Glacier -> Deep Space)
-   - Attempts immediate start for the active scene; preserves ALL archery SFX
+   Longshot — Multi-Engine Real Web Audio Soundtrack & Archery SFX
+   100% offline, zero external downloads, zero flat organ drones!
+   Exact user-selected soundtrack:
+   - Landing Page (menu):   L4 — Archer's Handpan    (Handpan groove, 86 BPM)
+   - Sports:                M03 — Stadium Pulse       (Drumline pulse, 116 BPM)
+   - Geography:             M04 — Trailblazer Acoustic(Karplus-Strong guitar, 108 BPM)
+   - Science:               M09 — Neon Orbit          (Synthwave arp, 108 BPM)
+   - General Knowledge:     M01 — Rooftop Study Beat  (Lo-fi boom-bap, 82 BPM)
+   - Politics:              M08 — Oasis Oud           (Hijaz oud + darbuka, 94 BPM)
+   - Wildlife:              M16 — Parliament Waltz    (3/4 Waltz, 120 BPM)
+   - Mixed Range:           M13 — Velvet Trio         (Jazz trio swing, 112 BPM)
    ========================================================================== */
 (function () {
   "use strict";
@@ -20,31 +24,19 @@
   let sfxGain = null;
   let musicGain = null;
   let themeGain = null;
-  let echoSend = null;
-  let echoNode = null;
-  let echoFilter = null;
-  let echoFeedback = null;
-  let noiseBufLong = null;
+  let verbNode = null;
+  let verbSend = null;
+  let noiseBuf = null;
+  let crackleNode = null;
 
   let muted = false;
   let musicMuted = false;
   let sfxVol = 0.85;
   let musicVol = 0.65;
   let currentTheme = "menu";
-  let currentDepthDist = 0;
   let schedulerTimer = null;
-  let ambientNodes = [];
+  let stepIdx = 0;
   let unlocked = false;
-
-  // Generative state (evolves continuously — never repeats identically!)
-  let beatCount = 0;
-  let barInSection = 0;
-  let sectionIdx = 0;
-  let lastSectionIdx = -1;
-  let currentChord = null;
-  let motif = [];
-  let motifCursor = 0;
-  let lastMelodyMidi = 0;
 
   try {
     muted = window.localStorage.getItem(MUTE_KEY) === "1";
@@ -59,107 +51,54 @@
     return 440 * Math.pow(2, (midi - 69) / 12);
   }
 
-  function pick(arr) {
-    return arr[Math.floor(Math.random() * arr.length)];
-  }
-
-  // 8 distinct musical worlds, each with its own scale, tempo, tone & 4 rotating chord progressions!
-  const WORLDS = {
+  const TRACKS = {
     menu: {
-      // Sunlit Horizon — F Lydian/Major airy harp & felt piano
-      bpm: 64, voice: "harp", padWave: "sine", padCutoff: 460, padVol: 0.036, leadVol: 0.048, leadDecay: 2.3, bassVol: 0.032, echo: 0.34,
-      scale: [65, 67, 69, 72, 74, 76, 77, 79, 81],
-      sections: [
-        [[53,57,60,64], [50,53,57,60], [46,50,53,57], [48,52,55,60]],
-        [[53,57,60,67], [52,55,59,62], [50,53,57,62], [48,52,55,59]],
-        [[46,50,53,60], [48,52,55,60], [45,48,52,55], [50,53,57,60]],
-        [[45,52,57,60], [46,50,53,57], [53,57,60,64], [48,52,55,60]],
-      ],
-      ambience: "breeze",
+      // L4 — Archer's Handpan
+      engine: "handpan", bpm: 86,
+      prog: [[50,57,62,65],[46,53,58,62],[48,55,60,64],[45,52,57,60]],
+      mel:  [69,72,74,77,76,74,72,69],
     },
     "Sports": {
-      // Morning Field — C Major bright acoustic marimba & pluck
-      bpm: 84, voice: "marimba", padWave: "triangle", padCutoff: 620, padVol: 0.028, leadVol: 0.056, leadDecay: 0.85, bassVol: 0.034, echo: 0.24,
-      scale: [60, 62, 64, 67, 69, 72, 74, 76, 79],
-      sections: [
-        [[48,55,60,64], [55,59,62,67], [57,60,64,67], [53,57,60,64]],
-        [[53,57,60,67], [48,52,55,60], [50,53,57,62], [55,59,62,65]],
-        [[57,60,64,69], [53,57,60,64], [48,55,60,64], [55,59,62,67]],
-        [[50,53,57,62], [55,59,62,67], [52,55,59,64], [53,57,60,64]],
-      ],
-      ambience: null,
+      // M03 — Stadium Pulse
+      engine: "drumline", bpm: 116,
+      prog: [[55,59,62,67],[48,52,55,60],[50,54,57,62],[52,55,59,64]],
+      mel:  [74,79,78,74,76,79,83,79],
     },
     "Geography": {
-      // Atlas Breeze — D Dorian warm wooden flute & breeze
-      bpm: 68, voice: "flute", padWave: "sine", padCutoff: 440, padVol: 0.036, leadVol: 0.044, leadDecay: 2.0, bassVol: 0.032, echo: 0.36,
-      scale: [62, 64, 65, 67, 69, 71, 72, 74, 76, 79],
-      sections: [
-        [[50,57,62,65], [55,59,62,69], [53,57,60,67], [48,55,60,64]],
-        [[45,52,57,60], [50,53,57,64], [55,59,62,67], [50,57,62,65]],
-        [[46,50,53,58], [48,52,55,60], [50,57,62,67], [45,52,57,62]],
-        [[53,57,60,64], [48,52,55,60], [45,48,52,55], [50,57,62,65]],
-      ],
-      ambience: "breeze",
+      // M04 — Trailblazer Acoustic
+      engine: "guitar", bpm: 108,
+      prog: [[50,54,57,62],[45,49,52,57],[47,50,54,57],[43,47,50,54]],
+      mel:  [74,78,81,78,76,74,71,74],
     },
     "Science": {
-      // Observatory — E Lydian soft cosmic piano & gentle celesta (ZERO buzzing sine hum!)
-      bpm: 60, voice: "celesta", padWave: "sine", padCutoff: 500, padVol: 0.030, leadVol: 0.042, leadDecay: 2.6, bassVol: 0.028, echo: 0.42,
-      scale: [64, 66, 68, 71, 73, 75, 76, 78, 80, 83],
-      sections: [
-        [[52,59,64,68], [54,61,66,71], [49,56,61,64], [47,54,59,63]],
-        [[45,52,57,61], [52,56,59,66], [49,56,61,68], [47,54,59,64]],
-        [[44,47,51,56], [45,52,57,64], [47,54,59,63], [52,59,64,68]],
-        [[49,56,61,64], [45,52,57,61], [47,54,59,63], [52,59,64,68]],
-      ],
-      ambience: "breeze",
+      // M09 — Neon Orbit
+      engine: "synthwave", bpm: 108,
+      prog: [[45,48,52,55],[41,45,48,53],[48,52,55,60],[43,47,50,55]],
+      mel:  [76,72,69,72,77,72,74,71],
     },
     "General Knowledge": {
-      // Cozy Library — G Major warm felt electric piano
-      bpm: 72, voice: "epiano", padWave: "triangle", padCutoff: 450, padVol: 0.030, leadVol: 0.048, leadDecay: 1.75, bassVol: 0.032, echo: 0.30,
-      scale: [62, 64, 67, 69, 71, 74, 76, 79, 81],
-      sections: [
-        [[55,59,62,66], [52,55,59,62], [48,52,55,59], [50,54,57,60]],
-        [[47,50,54,59], [52,55,59,62], [45,48,52,55], [50,54,57,62]],
-        [[48,52,55,59], [50,54,57,60], [55,59,62,66], [52,55,59,64]],
-        [[45,48,52,55], [47,50,54,59], [48,52,55,59], [50,54,57,62]],
-      ],
-      ambience: null,
+      // M01 — Rooftop Study Beat (cozy lo-fi default; easily swappable anytime!)
+      engine: "lofi", bpm: 82,
+      prog: [[53,57,60,64],[50,53,57,60],[48,52,55,58],[55,58,62,65]],
+      mel:  [72,69,74,72,76,74,72,67],
     },
     "Politics": {
-      // Marble Courtyard — A Minor serene harp & soft chamber pulse
-      bpm: 64, voice: "harp", padWave: "triangle", padCutoff: 380, padVol: 0.028, leadVol: 0.044, leadDecay: 2.0, bassVol: 0.032, echo: 0.34,
-      scale: [60, 62, 64, 67, 69, 72, 74, 76],
-      sections: [
-        [[45,52,57,60], [41,48,53,57], [48,55,60,64], [43,50,55,59]],
-        [[50,53,57,60], [45,52,57,60], [40,47,52,56], [45,52,57,60]],
-        [[41,48,53,57], [43,50,55,59], [48,55,60,64], [43,50,55,62]],
-        [[50,53,57,60], [43,50,55,59], [41,48,53,57], [45,52,57,60]],
-      ],
-      ambience: null,
+      // M08 — Oasis Oud
+      engine: "desert", bpm: 94,
+      prog: [[45,49,52,57],[46,50,53,58],[48,52,55,60],[45,49,52,57]],
+      mel:  [69,70,73,74,76,74,73,70],
     },
     "Wildlife": {
-      // Deep Forest Glade — D Major Pentatonic kalimba & gentle forest breeze
-      bpm: 66, voice: "marimba", padWave: "sine", padCutoff: 420, padVol: 0.034, leadVol: 0.046, leadDecay: 1.9, bassVol: 0.030, echo: 0.36,
-      scale: [62, 64, 66, 69, 71, 74, 76, 78, 81],
-      sections: [
-        [[50,54,57,62], [47,50,54,57], [43,47,50,54], [45,49,52,57]],
-        [[43,47,50,57], [50,54,57,64], [49,52,57,61], [47,50,54,57]],
-        [[43,47,50,54], [45,49,52,59], [50,54,57,62], [45,49,52,57]],
-        [[47,50,54,57], [43,47,50,54], [45,49,52,57], [50,54,57,62]],
-      ],
-      ambience: "forest",
+      // M16 — Parliament Waltz
+      engine: "waltz", bpm: 120,
+      prog: [[45,48,52,57],[50,53,57,60],[48,52,55,60],[40,44,47,52]],
+      mel:  [76,72,69,74,72,71,69,68],
     },
     "Mixed Range": {
-      // Wanderer's Sky — F Major gentle evolving piano & wind
-      bpm: 70, voice: "epiano", padWave: "sine", padCutoff: 480, padVol: 0.032, leadVol: 0.046, leadDecay: 2.0, bassVol: 0.032, echo: 0.34,
-      scale: [60, 62, 65, 67, 69, 72, 74, 77, 79],
-      sections: [
-        [[53,57,60,65], [48,52,55,60], [50,53,57,62], [46,50,53,58]],
-        [[50,53,57,60], [45,48,52,55], [46,50,53,57], [48,52,55,60]],
-        [[53,57,60,67], [50,53,57,62], [46,50,53,60], [48,52,55,59]],
-        [[46,50,53,57], [53,57,60,64], [50,53,57,62], [48,52,55,60]],
-      ],
-      ambience: "breeze",
+      // M13 — Velvet Trio
+      engine: "jazz", bpm: 112,
+      prog: [[46,50,53,57],[51,55,58,62],[48,51,55,58],[53,57,60,63]],
+      mel:  [74,72,70,74,77,75,74,70],
     },
   };
 
@@ -253,33 +192,29 @@
       themeGain.gain.value = 1;
       themeGain.connect(musicGain);
 
-      // Lush warm echo bus (gives notes organic studio bloom instead of dry loops!)
-      echoNode = ctx.createDelay(1.0);
-      echoNode.delayTime.value = 0.42;
-      echoFilter = ctx.createBiquadFilter();
-      echoFilter.type = "lowpass";
-      echoFilter.frequency.value = 1350;
-      echoFeedback = ctx.createGain();
-      echoFeedback.gain.value = 0.30;
-      echoSend = ctx.createGain();
-      echoSend.gain.value = 0.32;
-
-      echoSend.connect(echoNode);
-      echoNode.connect(echoFilter);
-      echoFilter.connect(echoFeedback);
-      echoFeedback.connect(echoNode);
-      echoFilter.connect(themeGain);
-
-      const len = Math.floor(ctx.sampleRate * 3.0);
-      noiseBufLong = ctx.createBuffer(1, len, ctx.sampleRate);
-      const d = noiseBufLong.getChannelData(0);
-      let b0 = 0;
-      for (let i = 0; i < len; i += 1) {
-        // Gentle pink-tinted noise (softer & warmer than harsh white noise!)
-        const w = Math.random() * 2 - 1;
-        b0 = 0.94 * b0 + w * 0.06;
-        d[i] = b0 * 3.2;
+      // Procedural Concert-Hall Convolution Reverb for rich acoustic depth!
+      verbNode = ctx.createConvolver();
+      const rLen = Math.floor(ctx.sampleRate * 1.9);
+      const ir = ctx.createBuffer(2, rLen, ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch += 1) {
+        const d = ir.getChannelData(ch);
+        for (let i = 0; i < rLen; i += 1) {
+          d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / rLen, 2.8);
+        }
       }
+      verbNode.buffer = ir;
+      verbSend = ctx.createGain();
+      verbSend.gain.value = 0.28;
+      const vFilt = ctx.createBiquadFilter();
+      vFilt.type = "lowpass";
+      vFilt.frequency.value = 2600;
+      verbSend.connect(verbNode);
+      verbNode.connect(vFilt);
+      vFilt.connect(themeGain);
+
+      noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+      const nd = noiseBuf.getChannelData(0);
+      for (let i = 0; i < nd.length; i += 1) nd[i] = Math.random() * 2 - 1;
     }
     if (ctx.state === "suspended") ctx.resume().catch(() => {});
     return ctx;
@@ -293,199 +228,183 @@
     return buf;
   }
 
-  function stopNodes(list) {
-    for (const n of list) {
-      try { n.stop(); } catch { /* ignore */ }
-      try { n.disconnect(); } catch { /* ignore */ }
+  function stopCrackle() {
+    if (crackleNode) {
+      try { crackleNode.stop(); crackleNode.disconnect(); } catch { /* ignore */ }
+      crackleNode = null;
     }
-    list.length = 0;
   }
 
-  // Ultra-gentle breathing wind/forest wash (NO constant buzzing sine oscillators!)
-  function startAmbience(kind) {
-    stopNodes(ambientNodes);
-    if (!kind || !ctx || !themeGain || !noiseBufLong) return;
-    const src = ctx.createBufferSource();
-    src.buffer = noiseBufLong;
-    src.loop = true;
-    const filter = ctx.createBiquadFilter();
-    filter.type = "lowpass";
-    filter.frequency.value = kind === "forest" ? 390 : 300;
+  /* ------------------------------------------------------------------
+     Real Instrument & Percussion Synthesis Helpers
+  ------------------------------------------------------------------ */
+  function kick(t, gain = 0.20, punch = 140) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = "sine"; o.frequency.setValueAtTime(punch, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.14);
+    g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+    o.connect(g); g.connect(themeGain); o.start(t); o.stop(t + 0.24);
+  }
+  function snare(t, gain = 0.075, freq = 1400) {
+    const s = ctx.createBufferSource(); s.buffer = noiseBuf;
+    const f = ctx.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = freq; f.Q.value = 1.1;
+    const g = ctx.createGain(); g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+    s.connect(f); f.connect(g); g.connect(themeGain); g.connect(verbSend);
+    s.start(t); s.stop(t + 0.14);
+  }
+  function hat(t, gain = 0.032, open = false) {
+    const s = ctx.createBufferSource(); s.buffer = noiseBuf;
+    const f = ctx.createBiquadFilter(); f.type = "highpass"; f.frequency.value = open ? 5500 : 7500;
+    const g = ctx.createGain(); const d = open ? 0.16 : 0.045;
+    g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.001, t + d);
+    s.connect(f); f.connect(g); g.connect(themeGain); s.start(t); s.stop(t + d + 0.01);
+  }
+  function wood(t, freq = 620, gain = 0.08) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = "triangle"; o.frequency.setValueAtTime(freq, t); o.frequency.exponentialRampToValueAtTime(freq * 0.78, t + 0.04);
+    g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+    o.connect(g); g.connect(themeGain); g.connect(verbSend); o.start(t); o.stop(t + 0.07);
+  }
+  function taiko(t, gain = 0.20) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = "sine"; o.frequency.setValueAtTime(105, t); o.frequency.exponentialRampToValueAtTime(48, t + 0.28);
+    g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+    o.connect(g); g.connect(themeGain); g.connect(verbSend); o.start(t); o.stop(t + 0.38);
+  }
+
+  function pianoKey(t, midi, gain = 0.08, dur = 1.4, bright = 1700) {
+    const f0 = m2f(midi);
+    const filt = ctx.createBiquadFilter(); filt.type = "lowpass";
+    filt.frequency.setValueAtTime(bright, t); filt.frequency.exponentialRampToValueAtTime(340, t + dur);
     const g = ctx.createGain();
-    g.gain.value = kind === "forest" ? 0.022 : 0.016;
-    // Slow 10-second breathing LFO so air swells naturally
-    const lfo = ctx.createOscillator();
-    const lfoG = ctx.createGain();
-    lfo.type = "sine";
-    lfo.frequency.value = 0.095;
-    lfoG.gain.value = 0.008;
-    lfo.connect(lfoG);
-    lfoG.connect(g.gain);
-    src.connect(filter);
-    filter.connect(g);
-    g.connect(themeGain);
-    src.start();
-    lfo.start();
-    ambientNodes.push(src, filter, g, lfo, lfoG);
+    g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(gain, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(gain * 0.36, t + 0.16); g.gain.exponentialRampToValueAtTime(0.0006, t + dur);
+    filt.connect(g); g.connect(themeGain); g.connect(verbSend);
+    [1, 2, 3].forEach((h, i) => {
+      const o = ctx.createOscillator(); o.type = i === 0 ? "triangle" : "sine";
+      o.frequency.value = f0 * h; o.detune.value = (i - 1) * 1.4;
+      const hg = ctx.createGain(); hg.gain.value = [1, 0.34, 0.10][i];
+      o.connect(hg); hg.connect(filt); o.start(t); o.stop(t + dur + 0.05);
+    });
   }
 
-  function playSoftBirdChirp() {
-    if (!ctx || !themeGain || musicMuted || document.hidden) return;
+  function pluckString(t, midi, gain = 0.11, dur = 1.1, brightness = 0.5) {
+    const freq = m2f(midi);
+    const period = Math.max(2, Math.floor(ctx.sampleRate / freq));
+    const len = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const out = buf.getChannelData(0);
+    for (let i = 0; i < period; i += 1) out[i] = Math.random() * 2 - 1;
+    const damp = 0.992 - (1 - brightness) * 0.01;
+    for (let i = period; i < len; i += 1) {
+      out[i] = (out[i - period] + out[i - period + 1]) * 0.5 * damp;
+    }
+    const s = ctx.createBufferSource(); s.buffer = buf;
+    const g = ctx.createGain(); g.gain.value = gain;
+    s.connect(g); g.connect(themeGain); g.connect(verbSend);
+    s.start(t);
+  }
+
+  function handpanNote(t, midi, gain = 0.095, dur = 1.35) {
+    const f0 = m2f(midi);
+    [[1, 1.0], [2, 0.42], [2.98, 0.18]].forEach(([mul, amp]) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = "sine"; o.frequency.value = f0 * mul;
+      g.gain.setValueAtTime(0.0006, t); g.gain.linearRampToValueAtTime(gain * amp, t + 0.009);
+      g.gain.exponentialRampToValueAtTime(0.0004, t + dur / Math.sqrt(mul));
+      o.connect(g); g.connect(themeGain); g.connect(verbSend); o.start(t); o.stop(t + dur + 0.05);
+    });
+  }
+
+  function chipNote(t, midi, gain = 0.04, dur = 0.16, wave = "sawtooth") {
+    const o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    o.type = wave; o.frequency.value = m2f(midi);
+    f.type = "lowpass"; f.frequency.value = 1800;
+    g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(gain, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+    o.connect(f); f.connect(g); g.connect(themeGain); o.start(t); o.stop(t + dur + 0.02);
+  }
+
+  function uprightBass(t, midi, gain = 0.13, dur = 0.42) {
+    const o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    o.type = "triangle"; o.frequency.value = m2f(midi);
+    f.type = "lowpass"; f.frequency.setValueAtTime(600, t); f.frequency.exponentialRampToValueAtTime(160, t + dur);
+    g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(gain, t + 0.014); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(f); f.connect(g); g.connect(themeGain); o.start(t); o.stop(t + dur + 0.02);
+  }
+
+  function playMusicStep(w, sIdx) {
     const now = ctx.currentTime;
-    const base = 1800 + Math.random() * 950;
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(base, now);
-    osc.frequency.exponentialRampToValueAtTime(base * 1.24, now + 0.07);
-    osc.frequency.exponentialRampToValueAtTime(base * 0.92, now + 0.16);
-    g.gain.setValueAtTime(0.0004, now);
-    g.gain.linearRampToValueAtTime(0.011, now + 0.03);
-    g.gain.exponentialRampToValueAtTime(0.0004, now + 0.19);
-    osc.connect(g); g.connect(echoSend || themeGain);
-    osc.start(now); osc.stop(now + 0.21);
-  }
+    const stepsPerBar = w.engine === "waltz" ? 6 : 8;
+    const barTotal = Math.floor(sIdx / stepsPerBar);
+    const bar = barTotal % w.prog.length;
+    const pos = sIdx % stepsPerBar;
+    const ch = w.prog[bar];
+    const nextCh = w.prog[(bar + 1) % w.prog.length];
+    // Subtle phrasing evolution every 2nd cycle so long sessions stay fresh!
+    const phraseShift = (Math.floor(barTotal / 4) % 2 === 1 && pos >= 6) ? 1 : 0;
+    const mNote = w.mel[(bar * 2 + Math.floor(pos / 2) + phraseShift) % w.mel.length];
+    const dyn = 0.9 + Math.random() * 0.18;
 
-  function playSoftPad(world, midiNotes, durationSec) {
-    if (!ctx || !themeGain || !midiNotes) return;
-    const now = ctx.currentTime;
-    // Smoothly darken filter in deep space / forest, brighten slightly in sunny meadow
-    const biomeCutOffset = currentDepthDist >= 1800 ? -120 : currentDepthDist >= 700 ? -60 : 40;
-    const filter = ctx.createBiquadFilter();
-    filter.type = "lowpass";
-    filter.frequency.setValueAtTime(Math.max(240, world.padCutoff + biomeCutOffset), now);
-    filter.Q.value = 0.55;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0004, now);
-    g.gain.linearRampToValueAtTime(world.padVol, now + durationSec * 0.34);
-    g.gain.setValueAtTime(world.padVol * 0.72, now + durationSec * 0.74);
-    g.gain.exponentialRampToValueAtTime(0.0004, now + durationSec * 1.15);
-    filter.connect(g); g.connect(themeGain);
-
-    for (let i = 0; i < midiNotes.length; i += 1) {
-      const m = midiNotes[i];
-      const osc = ctx.createOscillator();
-      osc.type = world.padWave;
-      osc.frequency.setValueAtTime(m2f(m), now);
-      // Tiny organic pitch drift without beating/vibration!
-      osc.detune.setValueAtTime((i - 1.5) * 2.2, now);
-      osc.connect(filter);
-      osc.start(now); osc.stop(now + durationSec * 1.2);
-    }
-
-    // Soft warm bass root note
-    const root = midiNotes[0] - 12;
-    const bass = ctx.createOscillator();
-    const bg = ctx.createGain();
-    bass.type = "sine";
-    bass.frequency.setValueAtTime(m2f(root), now);
-    bg.gain.setValueAtTime(0.0004, now);
-    bg.gain.linearRampToValueAtTime(world.bassVol, now + 0.22);
-    bg.gain.exponentialRampToValueAtTime(0.0004, now + durationSec * 0.94);
-    bass.connect(bg); bg.connect(themeGain);
-    bass.start(now); bass.stop(now + durationSec);
-  }
-
-  function playVoiceNote(world, midiNote, velocity = 1.0, decayScale = 1.0) {
-    if (!ctx || !themeGain || !midiNote) return;
-    const now = ctx.currentTime;
-    const decay = world.leadDecay * decayScale;
-    const peak = world.leadVol * velocity;
-    const destDry = themeGain;
-    const destWet = echoSend || themeGain;
-
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    const filt = ctx.createBiquadFilter();
-    filt.type = "lowpass";
-
-    if (world.voice === "marimba") {
-      osc.type = "sine";
-      filt.frequency.value = 1800;
-      g.gain.setValueAtTime(0.0004, now);
-      g.gain.linearRampToValueAtTime(peak, now + 0.012);
-      g.gain.exponentialRampToValueAtTime(0.0004, now + Math.min(1.2, decay));
-    } else if (world.voice === "flute") {
-      osc.type = "triangle";
-      filt.frequency.value = 1250;
-      g.gain.setValueAtTime(0.0004, now);
-      g.gain.linearRampToValueAtTime(peak * 0.85, now + 0.14);
-      g.gain.setValueAtTime(peak * 0.72, now + Math.max(0.2, decay * 0.45));
-      g.gain.exponentialRampToValueAtTime(0.0004, now + decay);
-    } else if (world.voice === "celesta") {
-      osc.type = "sine";
-      filt.frequency.value = 2600;
-      g.gain.setValueAtTime(0.0004, now);
-      g.gain.linearRampToValueAtTime(peak * 0.9, now + 0.018);
-      g.gain.exponentialRampToValueAtTime(0.0004, now + decay);
-      // Soft octave sparkle overtone (short, never drones!)
-      const ov = ctx.createOscillator();
-      const og = ctx.createGain();
-      ov.type = "sine"; ov.frequency.setValueAtTime(m2f(midiNote + 12), now);
-      og.gain.setValueAtTime(0.0003, now);
-      og.gain.linearRampToValueAtTime(peak * 0.16, now + 0.015);
-      og.gain.exponentialRampToValueAtTime(0.0003, now + decay * 0.52);
-      ov.connect(og); og.connect(destWet);
-      ov.start(now); ov.stop(now + decay * 0.55);
-    } else {
-      // harp / epiano — warm organic felt pluck
-      osc.type = world.voice === "epiano" ? "triangle" : "sine";
-      filt.frequency.value = 1480;
-      g.gain.setValueAtTime(0.0004, now);
-      g.gain.linearRampToValueAtTime(peak, now + 0.028);
-      g.gain.exponentialRampToValueAtTime(0.0004, now + decay);
-    }
-
-    osc.frequency.setValueAtTime(m2f(midiNote), now);
-    osc.connect(filt);
-    filt.connect(g);
-    g.connect(destDry);
-    g.connect(destWet);
-    osc.start(now);
-    osc.stop(now + decay + 0.06);
-  }
-
-  // Generate a fresh 8-beat musical motif with smooth stepwise motion & breathing rests!
-  function buildFreshMotif(world, chord) {
-    const scale = world.scale;
-    const out = [];
-    const chordPcs = new Set((chord || []).map((m) => m % 12));
-    // Start cleanly on a chord tone in the middle of the scale
-    let idx = Math.floor(scale.length * 0.35 + Math.random() * 2.5);
-    for (let step = 0; step < 8; step += 1) {
-      const restChance = step === 3 || step === 7 ? 0.58 : (step === 0 ? 0.18 : 0.36);
-      if (Math.random() < restChance) {
-        out.push(0);
-        continue;
+    if (w.engine === "handpan") {
+      if (pos === 0 || pos === 3) kick(now, 0.14 * dyn, 110);
+      if (pos === 2 || pos === 6) wood(now, 540, 0.045 * dyn);
+      hat(now, (pos % 2 === 0 ? 0.016 : 0.028) * dyn);
+      const pat = [0, 3, 1, 2, 3, 1, 2, 3];
+      handpanNote(now, ch[pat[pos] % ch.length] + 12, (pos === 0 ? 0.105 : 0.07) * dyn, 1.4);
+      if (pos === 0) uprightBass(now, ch[0] - 12, 0.12, 0.65);
+    } else if (w.engine === "drumline") {
+      if (pos === 0 || pos === 2 || pos === 4 || pos === 6) kick(now, 0.22 * dyn, 150);
+      if (pos === 2 || pos === 6) snare(now, 0.085 * dyn, 1750);
+      if (pos % 2 === 1) hat(now, 0.032 * dyn, pos === 7);
+      if (pos === 0 || pos === 3 || pos === 6) {
+        ch.forEach((n) => chipNote(now, n, 0.022 * dyn, 0.22, "sawtooth"));
       }
-      // Stepwise contour (feels human & lyrical, never random jumping!)
-      const delta = pick([-2, -1, -1, 0, 1, 1, 2]);
-      idx = Math.max(0, Math.min(scale.length - 1, idx + delta));
-      let note = scale[idx];
-      // Nudge downbeat gently onto a chord tone for pleasing harmony
-      if (step === 0 && !chordPcs.has(note % 12)) {
-        const match = scale.find((n) => chordPcs.has(n % 12) && Math.abs(n - note) <= 3);
-        if (match) note = match;
+      uprightBass(now, ch[0] - 12, 0.13, 0.22);
+      if (pos === 0 || pos === 4) pianoKey(now, mNote + 12, 0.055 * dyn, 0.35, 2400);
+    } else if (w.engine === "guitar") {
+      const pat = [0, 2, 1, 3, 2, 1, 3, 2];
+      const note = ch[pat[pos] % ch.length] + (pos === 0 ? 0 : 12);
+      pluckString(now, pos === 0 ? ch[0] : note, (pos === 0 ? 0.16 : 0.095) * dyn, 1.15, pos === 0 ? 0.35 : 0.6);
+      if (pos === 3 || pos === 7) wood(now, 720, 0.026 * dyn);
+    } else if (w.engine === "synthwave") {
+      if (pos === 0 || pos === 4) kick(now, 0.21 * dyn, 155);
+      if (pos === 4) snare(now, 0.072 * dyn, 1600);
+      chipNote(now, ch[0] - 12, 0.068 * dyn, 0.18, "sawtooth");
+      pianoKey(now, ch[pos % ch.length] + 12, 0.044 * dyn, 0.55, 2500);
+    } else if (w.engine === "lofi") {
+      if (pos === 0 || pos === 5) kick(now, 0.22 * dyn, 125);
+      if (pos === 2 || pos === 6) snare(now, 0.065 * dyn, 1300);
+      if (pos % 2 === 0) hat(now, 0.024 * dyn);
+      else hat(now + 0.03, 0.016 * dyn);
+      if (pos === 0) {
+        ch.forEach((n, i) => pianoKey(now + i * 0.022, n, 0.052 * dyn, 2.2, 920));
+        uprightBass(now, ch[0] - 12, 0.13, 0.8);
       }
-      if (note === lastMelodyMidi && Math.random() < 0.65) {
-        idx = Math.max(0, Math.min(scale.length - 1, idx + (Math.random() < 0.5 ? 1 : -1)));
-        note = scale[idx];
+      if (pos === 4) pianoKey(now, mNote, 0.055 * dyn, 0.9, 1100);
+      if (pos === 7 && Math.random() < 0.7) pianoKey(now + 0.025, mNote - 2, 0.042 * dyn, 0.6, 1000);
+    } else if (w.engine === "desert") {
+      if (pos === 0 || pos === 3) taiko(now, 0.17 * dyn);
+      if (pos === 2 || pos === 6) wood(now, 980, 0.048 * dyn);
+      if (pos === 5 || pos === 7) snare(now, 0.036 * dyn, 2400);
+      pluckString(now, mNote, 0.10 * dyn, 0.65, 0.65);
+      if (pos === 0) pluckString(now, ch[0] - 12, 0.13 * dyn, 0.9, 0.4);
+    } else if (w.engine === "waltz") {
+      if (pos === 0) {
+        uprightBass(now, ch[0] - 12, 0.14 * dyn, 0.55);
+        pianoKey(now, mNote + 12, 0.06 * dyn, 1.1, 2300);
+      } else if (pos === 2 || pos === 4) {
+        ch.slice(1).forEach((n) => pianoKey(now, n, 0.036 * dyn, 0.5, 1400));
+      } else if (pos === 3) {
+        pianoKey(now, mNote + 12, 0.044 * dyn, 0.8, 2100);
       }
-      lastMelodyMidi = note;
-      // Gently lift melody by an octave inside high sky / space biomes!
-      if (currentDepthDist >= 2200 && note < 74) note += 12;
-      out.push(note);
+    } else if (w.engine === "jazz") {
+      const walk = [ch[0], ch[1], ch[2], nextCh[0] - 1];
+      if (pos % 2 === 0) uprightBass(now, walk[Math.floor(pos / 2)] - 12, 0.14 * dyn, 0.42);
+      if (pos === 0 || pos === 2 || pos === 4 || pos === 6) hat(now, 0.022 * dyn, pos === 2);
+      if (pos === 3 || pos === 7) hat(now + 0.02, 0.018 * dyn);
+      if (pos === 0 || pos === 5) ch.forEach((n) => pianoKey(now, n, 0.042 * dyn, 0.9, 1300));
+      if (pos === 2 || pos === 6) pianoKey(now, mNote, 0.046 * dyn, 0.55, 1600);
     }
-    return out;
-  }
-
-  function pickNextSection(world) {
-    const count = world.sections.length;
-    if (count <= 1) return 0;
-    let next = Math.floor(Math.random() * count);
-    if (next === lastSectionIdx) next = (next + 1 + Math.floor(Math.random() * (count - 1))) % count;
-    lastSectionIdx = next;
-    return next;
   }
 
   function stopScheduler() {
@@ -493,6 +412,7 @@
       window.clearInterval(schedulerTimer);
       schedulerTimer = null;
     }
+    stopCrackle();
   }
 
   function startSynthScheduler() {
@@ -500,69 +420,31 @@
     if (!unlocked || musicMuted || document.hidden) return;
     const ac = ensureCtx();
     if (!ac) return;
-    const world = WORLDS[currentTheme] || WORLDS.menu;
-    const beatMs = Math.round((60 / world.bpm) * 1000);
-    const barBeats = 4;
+    const w = TRACKS[currentTheme] || TRACKS.menu;
 
-    if (echoSend) echoSend.gain.setTargetAtTime(world.echo || 0.30, ac.currentTime, 0.25);
-    startAmbience(world.ambience);
+    if (w.engine === "lofi") {
+      const s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
+      const f = ac.createBiquadFilter(); f.type = "highpass"; f.frequency.value = 3400;
+      const g = ac.createGain(); g.gain.value = 0.0038;
+      s.connect(f); f.connect(g); g.connect(themeGain); s.start();
+      crackleNode = s;
+    }
 
-    sectionIdx = pickNextSection(world);
-    barInSection = 0;
-    beatCount = 0;
-    const startSec = world.sections[sectionIdx];
-    currentChord = startSec[0];
-    motif = buildFreshMotif(world, currentChord);
-    motifCursor = 0;
-
-    playSoftPad(world, currentChord, (beatMs * barBeats) / 1000);
-    // Warm immediate opening note for the displayed scene!
-    playVoiceNote(world, currentChord[2] + 12, 0.72, 1.15);
-
+    stepIdx = 0;
+    const stepMs = Math.round((60 / w.bpm / 2) * 1000);
+    playMusicStep(w, stepIdx++);
     schedulerTimer = window.setInterval(() => {
       if (!ctx || musicMuted || document.hidden) return;
       if (ctx.state === "suspended") ctx.resume().catch(() => {});
-      const w = WORLDS[currentTheme] || WORLDS.menu;
-      const beatInBar = beatCount % barBeats;
-
-      if (beatCount > 0 && beatInBar === 0) {
-        barInSection += 1;
-        if (barInSection >= w.sections[sectionIdx].length) {
-          barInSection = 0;
-          sectionIdx = pickNextSection(w);
-        }
-        currentChord = w.sections[sectionIdx][barInSection];
-        // Slight organic bar-duration breathing
-        playSoftPad(w, currentChord, (beatMs * barBeats) / 1000);
-      }
-
-      if (motifCursor >= motif.length) {
-        motif = buildFreshMotif(w, currentChord);
-        motifCursor = 0;
-      }
-
-      const mNote = motif[motifCursor++];
-      const dyn = (beatInBar === 0 ? 0.92 : beatInBar === 2 ? 0.78 : 0.58) * (0.88 + Math.random() * 0.22);
-      if (mNote) {
-        playVoiceNote(w, mNote, dyn, 0.95 + Math.random() * 0.3);
-      } else if (beatInBar === 2 && currentChord && Math.random() < 0.45) {
-        // Occasional gentle chord-tone arpeggio whisper during pauses
-        playVoiceNote(w, pick(currentChord) + 12, 0.36, 0.85);
-      }
-
-      // Rare natural forest birdsong in Wildlife / Geography below the clouds
-      if ((w.ambience === "forest" || currentTheme === "Geography") && currentDepthDist < 1200 && Math.random() < 0.045) {
-        playSoftBirdChirp();
-      }
-      beatCount += 1;
-    }, beatMs);
+      const cur = TRACKS[currentTheme] || TRACKS.menu;
+      playMusicStep(cur, stepIdx++);
+    }, stepMs);
   }
 
   function startScheduler() {
     if (!unlocked || musicMuted || document.hidden) return;
     if (startMp3IfAvailable(currentTheme)) {
       stopScheduler();
-      stopNodes(ambientNodes);
       return;
     }
     fadeOutMp3();
@@ -685,19 +567,17 @@
       try { window.localStorage.setItem(MUSIC_MUTE_KEY, musicMuted ? "1" : "0"); } catch { /* ignore */ }
       if (!musicMuted) sfx.unlock();
       syncGains();
-      if (musicMuted) { fadeOutMp3(); stopScheduler(); stopNodes(ambientNodes); }
+      if (musicMuted) { fadeOutMp3(); stopScheduler(); }
       else { startScheduler(); }
       return musicMuted;
     },
 
     toggleMusicMute() { return sfx.setMusicMuted(!musicMuted); },
 
-    setSkyDepth(totalDistance) {
-      currentDepthDist = Math.max(0, Number(totalDistance) || 0);
-    },
+    setSkyDepth() { /* each track keeps its chosen musical groove cleanly */ },
 
     setMusicTheme(themeName) {
-      const next = WORLDS[themeName] ? themeName : "menu";
+      const next = TRACKS[themeName] ? themeName : "menu";
       if (next === currentTheme && (schedulerTimer !== null || (activeMp3 && activeMp3Theme === next))) return;
       currentTheme = next;
       if (!unlocked || musicMuted || !ctx || !themeGain) return;
@@ -706,14 +586,13 @@
       themeGain.gain.setTargetAtTime(0.01, now, 0.14);
       fadeOutMp3();
       stopScheduler();
-      stopNodes(ambientNodes);
       window.setTimeout(() => {
         if (currentTheme !== next || musicMuted || document.hidden) return;
         const t = ctx.currentTime;
         themeGain.gain.cancelScheduledValues(t);
-        themeGain.gain.setTargetAtTime(1, t, 0.28);
+        themeGain.gain.setTargetAtTime(1, t, 0.25);
         startScheduler();
-      }, 360);
+      }, 320);
     },
 
     click() {
@@ -960,8 +839,7 @@
     },
   };
 
-  // Attempt immediate scene music playback on load (works in installed PWAs / permissive browsers),
-  // and cleanly catch/unlock on the very first user tap or key press where autoplay is blocked!
+  // Attempt immediate scene music playback on load (gracefully unlocks on first tap/key if blocked)
   if (!musicMuted) {
     try {
       const testAc = ensureCtx();
@@ -970,7 +848,7 @@
         syncGains();
         startScheduler();
       }
-    } catch { /* fallback to gesture unlock */ }
+    } catch { /* fallback to first gesture */ }
   }
 
   const unlockOnce = () => {
@@ -985,7 +863,6 @@
     if (document.hidden) {
       if (activeMp3) { try { activeMp3.pause(); } catch { /* ignore */ } }
       stopScheduler();
-      stopNodes(ambientNodes);
     } else if (unlocked && !musicMuted) {
       startScheduler();
     }
