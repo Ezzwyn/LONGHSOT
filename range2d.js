@@ -699,6 +699,49 @@
     }
 
     const TIER_POWER = { practice: 0.0, meadow: 0.12, glade: 0.25, ridge: 0.55, cloud: 0.80, horizon: 1.0 };
+    // Natural ballistic launch angles (radians) scaled by shot distance & rarity tier!
+    const TIER_LAUNCH_DEG = { practice: 18, meadow: 24, glade: 29, ridge: 34, cloud: 39, horizon: 44 };
+
+    function computeBallisticShot(x0, y0, x1, y1, tierKey, durationSec) {
+      const dx = Math.max(80, x1 - x0);
+      const dy = y1 - y0; // canvas Y grows downward (negative = target higher than bow)
+      // Pythagorean slant distance from bow tip to target bullseye
+      const slantDist = Math.hypot(dx, dy);
+      const T = Math.max(0.6, durationSec);
+
+      // Base elevation angle from tier + slight distance boost for longer shots
+      const baseDeg = TIER_LAUNCH_DEG[tierKey] ?? 22;
+      let theta = (baseDeg * Math.PI) / 180;
+
+      // Ensure arrow actually rises cleanly above straight line (dx*tan(theta) + dy > 0)
+      const minTheta = Math.atan2(Math.max(40, -dy + dx * 0.18), dx);
+      if (theta < minTheta) theta = minTheta;
+
+      // Cap apex so even a 1,000 m Horizon lob stays gracefully framed inside the sky!
+      const safeTopY = height * 0.09;
+      const maxAllowedRise = Math.max(90, y0 - safeTopY);
+      // For y(t)=y0 - dx*tan(theta)*u + 0.5*g*T^2*u^2, approximate apex above y0 is ~(dx*tan(theta))^2 / (2*(dx*tan(theta)+dy)*2)
+      // Solve exact safe theta iteratively (fast, exact, handles any screen aspect ratio!)
+      for (let iter = 0; iter < 6; iter += 1) {
+        const tanT = Math.tan(theta);
+        const vyT = -dx * tanT;
+        const gT2 = 2 * (dy - vyT);
+        if (gT2 <= 1) break;
+        const apexRise = (vyT * vyT) / (2 * gT2);
+        if (apexRise <= maxAllowedRise) break;
+        theta *= 0.88;
+      }
+
+      const vx = dx / T;
+      const vy = (-dx * Math.tan(theta)) / T;
+      const g = (2 * (dy - vy * T)) / (T * T);
+      // Initial launch speed magnitude (Pythagoras!)
+      const v0 = Math.hypot(vx, vy);
+      const apexT = clamp(-vy / Math.max(0.0001, g), 0, T);
+      const apexY = y0 + vy * apexT + 0.5 * g * apexT * apexT;
+
+      return { x0, y0, x1, y1, dx, dy, slantDist, theta, vx, vy, g, v0, T, apexY };
+    }
 
     function getBowTipWorld(drawAmt, aimAng, power = drawPower) {
       const gy = groundY();
@@ -1320,8 +1363,11 @@
       if (a.type === "flight") {
         const pwr = TIER_POWER[a.cfg.key] ?? 0;
         const drawEnd = pwr >= 0.9 ? 1450 : pwr >= 0.7 ? 1120 : pwr >= 0.5 ? 820 : 520;
-        const flyEnd = drawEnd + a.cfg.durationMs, settleEnd = flyEnd + 580;
-        const targetAim = pwr >= 0.9 ? -0.60 : pwr >= 0.7 ? -0.46 : pwr >= 0.5 ? -0.30 : -clamp(0.08 + pwr * 0.16, 0.08, 0.14);
+        const flyEnd = drawEnd + a.cfg.durationMs, settleEnd = flyEnd + 650;
+        // Pre-match the bow aim angle to the true trigonometric ballistic launch angle!
+        const estTip = getBowTipWorld(1, -((TIER_LAUNCH_DEG[a.cfg.key] ?? 22) * Math.PI) / 180, pwr);
+        const estShot = computeBallisticShot(estTip.x, estTip.y, a.embedX, gy - a.targetH, a.cfg.key, a.cfg.durationMs / 1000);
+        const targetAim = -estShot.theta;
         if (a.tMs <= drawEnd) {
           const rawD = clamp(a.tMs / drawEnd, 0, 1);
           // Rare shots use a 3-beat hero tension curve: heave -> struggle shake -> aim lock!
@@ -1359,24 +1405,19 @@
           if (!a.released) {
             a.released = true;
             const tip = getBowTipWorld(1, targetAim, pwr);
-            const launchAng = tip.worldAngle;
-            a.launchX = tip.x;
-            a.launchY = tip.y;
-            a.launchAng = launchAng;
-            // True quadratic Bezier control point placed STRAIGHT along the bow's exact launch ray!
-            // Guarantees P'(0) === launchAng (arrow shoots strictly from the bow angle with zero dip or jump!)
-            const dxTotal = Math.max(120, a.embedX - a.launchX);
-            const ctrlDist = Math.min(dxTotal * 0.48, 220 + pwr * 420);
-            const rawCtrlY = a.launchY + Math.sin(launchAng) * ctrlDist;
-            a.ctrlX = a.launchX + Math.cos(launchAng) * ctrlDist;
-            a.ctrlY = clamp(rawCtrlY, height * 0.08, a.launchY - 24);
+            // Exact Pythagorean + Trigonometric ballistic solution from real bow tip to bullseye!
+            const shot = computeBallisticShot(tip.x, tip.y, a.embedX, gy - a.targetH, a.cfg.key, a.cfg.durationMs / 1000);
+            a.shot = shot;
+            a.launchX = shot.x0;
+            a.launchY = shot.y0;
+            a.launchAng = -shot.theta;
             // Smooth visual launch release
             bowDraw = 0;
             strainShake = 0;
             chargeGlow = 0;
             releaseRecoil = 0.85;
             stringVibTime = 0;
-            emitStreakReleaseFx(tip.x, tip.y, launchAng, activeStreak, pwr);
+            emitStreakReleaseFx(tip.x, tip.y, a.launchAng, activeStreak, pwr);
             if (pwr >= 0.5) {
               releaseRing = 1.0;
               releaseRingX = tip.gripX;
@@ -1387,9 +1428,9 @@
             archerShowsNockedArrow = false;
             arrow.visible = true;
             arrow.stuck = false;
-            arrow.x = tip.x;
-            arrow.y = tip.y;
-            arrow.angle = launchAng;
+            arrow.x = shot.x0;
+            arrow.y = shot.y0;
+            arrow.angle = a.launchAng;
             if (typeof a.onRelease === "function") a.onRelease();
           }
           releaseRecoil = Math.max(0, releaseRecoil - dt * (pwr >= 0.5 ? 1.55 : 2.1));
@@ -1398,27 +1439,37 @@
           screenKickY *= Math.pow(0.002, dt);
           stringVibTime += dt;
           aimAngle = lerp(aimAngle, targetAim * 0.72, Math.min(1, dt * 5));
-          cameraZoom = lerp(cameraZoom, 1.0, Math.min(1, dt * 5.2));
+
           const rawP = clamp((a.tMs - drawEnd) / a.cfg.durationMs, 0, 1);
           speedLineAlpha = pwr >= 0.5 ? Math.sin(rawP * Math.PI) * (0.45 + pwr * 0.55) : 0;
-          // Fast crisp launch off the bowstring, silky deceleration into the target bullseye!
-          const p = 1 - Math.pow(1 - rawP, 1.65);
-          const omp = 1 - p;
-          const targetY = gy - a.targetH;
+
+          // True kinematic projectile equations (constant gravity, exact velocity tangent!)
+          const shot = a.shot;
+          const tFlight = rawP * shot.T;
           const prevX = arrow.x, prevY = arrow.y;
-          // Exact quadratic Bezier position B(p)
-          arrow.x = omp * omp * a.launchX + 2 * omp * p * a.ctrlX + p * p * a.embedX;
-          arrow.y = omp * omp * a.launchY + 2 * omp * p * a.ctrlY + p * p * targetY;
-          // Exact analytical derivative B'(p) -> silky-smooth tangent angle at EVERY frame (0° pop!)
-          const dBx = 2 * omp * (a.ctrlX - a.launchX) + 2 * p * (a.embedX - a.ctrlX);
-          const dBy = 2 * omp * (a.ctrlY - a.launchY) + 2 * p * (targetY - a.ctrlY);
-          arrow.angle = Math.atan2(dBy, Math.max(0.001, dBx));
-          cameraX = lerp(cameraX, Math.max(a.startCamX, arrow.x - width * 0.44), Math.min(1, dt * 7.2));
+          arrow.x = shot.x0 + shot.vx * tFlight;
+          arrow.y = shot.y0 + shot.vy * tFlight + 0.5 * shot.g * tFlight * tFlight;
+          const instVy = shot.vy + shot.g * tFlight;
+          // Trigonometry atan2(dy/dt, dx/dt) aligns arrow shaft strictly tangent to its parabola!
+          arrow.angle = Math.atan2(instVy, shot.vx);
+          a.lastEntryAng = arrow.angle;
+
+          // Track the airborne arrow horizontally & smoothly ZOOM IN on the arrow in mid-air!
+          const desiredCamX = Math.max(a.startCamX, arrow.x - width * 0.46);
+          cameraX = lerp(cameraX, desiredCamX, Math.min(1, dt * 7.8));
+          const peakZoom = 1.22 + pwr * 0.30; // Yard 1.22x -> Beyond 1.52x!
+          // Smooth bell curve: zooms in strongly after release, peaks mid-flight, eases down approaching impact!
+          const zoomEnv = Math.pow(Math.sin(rawP * Math.PI), 0.70);
+          const targetAirZoom = 1.0 + (peakZoom - 1.0) * zoomEnv;
+          cameraZoom = lerp(cameraZoom, targetAirZoom, Math.min(1, dt * 8.5));
+          zoomFocusX = clamp(arrow.x - cameraX, width * 0.18, width * 0.82);
+          zoomFocusY = clamp(arrow.y, height * 0.16, gy - 36);
+
           emitAccumPx += Math.hypot(arrow.x - prevX, arrow.y - prevY);
           if (emitAccumPx >= 95) { emitAccumPx = 0; emitSingleStreakParticle(arrow.x, arrow.y, arrow.angle, activeStreak); }
           trailPoints.push({ x: arrow.x - Math.cos(arrow.angle) * 44, y: arrow.y - Math.sin(arrow.angle) * 44, life: 1 });
           if (trailPoints.length > 26) trailPoints.shift();
-          setCounter(true, p * a.cfg.distance, a.cfg.label);
+          setCounter(true, rawP * a.cfg.distance, a.cfg.label);
         } else if (a.tMs <= settleEnd) {
           releaseRecoil = Math.max(0, releaseRecoil - dt * 2.5);
           releaseRing = Math.max(0, releaseRing - dt * 2.5);
@@ -1428,34 +1479,45 @@
           stringVibTime += dt;
           if (!a.hit) {
             const targetY = gy - a.targetH;
-            const entryAng = clamp(Math.atan2(targetY - (a.ctrlY ?? targetY), Math.max(1, a.embedX - (a.ctrlX ?? a.embedX - 100))), -0.14, 0.34);
-            a.hit = true; arrow.stuck = true; arrow.x = a.embedX; arrow.y = targetY; arrow.angle = entryAng;
+            const entryAng = clamp(a.lastEntryAng ?? 0.25, 0.08, 0.82);
+            a.hit = true; a.hitStartZoom = cameraZoom;
+            arrow.stuck = true; arrow.x = a.embedX; arrow.y = targetY; arrow.angle = entryAng;
             arrow.vibTime = 0; arrow.vibAmp = 14; if (currentTarget) currentTarget.ringAlpha = 1;
             emitImpactBurst(a.embedX, targetY, a.cfg.glow, 16, true);
             setCounter(true, a.cfg.distance, a.cfg.label);
             if (pwr >= 0.7) { hitStopTimer = 0.042; screenKickX = 5 + pwr * 4; }
             if (typeof a.onImpact === "function") a.onImpact();
           }
-          arrow.vibTime += dt; const lp = clamp((a.tMs - flyEnd) / 580, 0, 1);
-          cameraX = lerp(cameraX, a.embedX - width * 0.54, Math.min(1, dt * 7.5));
-          cameraZoom = lerp(1.0, 1.24, easeOutCubic(lp)); zoomFocusX = a.embedX - cameraX; zoomFocusY = gy - a.targetH;
+          arrow.vibTime += dt; const lp = clamp((a.tMs - flyEnd) / 650, 0, 1);
+          // Smoothly ZOOM OUT back to the original 1.0x frame as soon as the arrow strikes the target!
+          cameraX = lerp(cameraX, a.embedX - width * 0.56, Math.min(1, dt * 6.5));
+          cameraZoom = lerp(a.hitStartZoom || cameraZoom, 1.0, easeOutCubic(lp));
+          zoomFocusX = lerp(zoomFocusX, a.embedX - cameraX, Math.min(1, dt * 8));
+          zoomFocusY = lerp(zoomFocusY, gy - a.targetH, Math.min(1, dt * 8));
           if (currentTarget) { currentTarget.ringAlpha = Math.max(0, 1 - lp * 1.4); currentTarget.tilt = Math.sin(lp * Math.PI * 5) * 0.09 * Math.exp(-lp * 3.8); }
-        } else { if (currentTarget) { currentTarget.ringAlpha = 0; currentTarget.tilt = 0; } finishAnim(); }
+        } else {
+          cameraZoom = 1.0;
+          if (currentTarget) { currentTarget.ringAlpha = 0; currentTarget.tilt = 0; }
+          finishAnim();
+        }
       } else if (a.type === "relocate") {
+        const shouldWalk = Math.abs(a.toX - a.fromX) >= 8;
         const p = easeInOutCubic(clamp(a.tMs / 680, 0, 1));
-        isWalking = true;
-        walkPhase += dt * 15;
-        dustTimer += dt;
-        if (dustTimer >= 0.14) { dustTimer = 0; emitDustPuff(archerX - 10, gy + 2); }
+        isWalking = shouldWalk;
+        if (shouldWalk) {
+          walkPhase += dt * 15;
+          dustTimer += dt;
+          if (dustTimer >= 0.14) { dustTimer = 0; emitDustPuff(archerX - 10, gy + 2); }
+        }
         bowDraw = 0;
         releaseRecoil = 0;
         aimAngle = lerp(aimAngle, 0, Math.min(1, dt * 8));
-        archerShowsNockedArrow = false;
+        archerShowsNockedArrow = !shouldWalk;
         archerX = lerp(a.fromX, a.toX, p); cameraX = lerp(a.fromCamX, archerX - archerAnchorOffset(), p); cameraZoom = lerp(a.fromZoom, 1.0, p); arrow.visible = false;
-        if (a.tMs >= 680) {
+        if (a.tMs >= (shouldWalk ? 680 : 220)) {
           isWalking = false; drawPower = 0; strainShake = 0; chargeGlow = 0; aimAngle = 0; bowDraw = 0; releaseRecoil = 0; speedLineAlpha = 0; cameraZoom = 1.0;
           if (currentTarget && !currentTarget.isDud && a.savedEmbedX) {
-            pastTargets.push({ x: currentTarget.x, tier: currentTarget.tier, ringAlpha: 0, isDud: false, tilt: 0, embedX: a.savedEmbedX, targetH: targetPostH(currentTarget.tier), entryAng: arrow.angle || 0.12 });
+            pastTargets.push({ x: currentTarget.x, tier: currentTarget.tier, ringAlpha: 0, isDud: false, tilt: 0, embedX: a.savedEmbedX, targetH: targetPostH(currentTarget.tier), entryAng: arrow.angle || 0.22 });
             if (pastTargets.length > 8) pastTargets.shift();
           }
           currentTarget = null; archerShowsNockedArrow = true; arrow.visible = false; arrow.stuck = false; arrow.vibAmp = 0; setCounter(false, 0, ""); finishAnim();
@@ -1532,11 +1594,23 @@
 
     function relocateArcher() {
       setCounter(false, 0, "");
-      const destX = currentTarget && !currentTarget.isDud ? currentTarget.x - 42 : archerX;
-      const savedEmbedX = currentTarget && !currentTarget.isDud ? currentTarget.x - targetRadius(currentTarget.tier) * 0.42 : 0;
+      const hasValidTarget = Boolean(currentTarget && !currentTarget.isDud);
+      const destX = hasValidTarget ? currentTarget.x - 42 : archerX;
+      const savedEmbedX = hasValidTarget ? currentTarget.x - targetRadius(currentTarget.tier) * 0.42 : 0;
+      const moveDist = Math.abs(destX - archerX);
+      // On Skip or Time's Up there is no target ahead — NEVER run in place!
+      if (moveDist < 8) {
+        isWalking = false; bowDraw = 0; aimAngle = 0; releaseRecoil = 0;
+        drawPower = 0; strainShake = 0; chargeGlow = 0; speedLineAlpha = 0;
+        currentTarget = null; archerShowsNockedArrow = true;
+        arrow.visible = false; arrow.stuck = false; arrow.vibAmp = 0;
+        cameraZoom = 1.0; cameraX = archerX - archerAnchorOffset();
+        render(0);
+        return Promise.resolve();
+      }
       if (prefersReducedMotion()) {
-        if (currentTarget && !currentTarget.isDud && savedEmbedX) {
-          pastTargets.push({ x: currentTarget.x, tier: currentTarget.tier, ringAlpha: 0, isDud: false, tilt: 0, embedX: savedEmbedX, targetH: targetPostH(currentTarget.tier) });
+        if (hasValidTarget && savedEmbedX) {
+          pastTargets.push({ x: currentTarget.x, tier: currentTarget.tier, ringAlpha: 0, isDud: false, tilt: 0, embedX: savedEmbedX, targetH: targetPostH(currentTarget.tier), entryAng: arrow.angle || 0.22 });
           if (pastTargets.length > 8) pastTargets.shift();
         }
         archerX = destX; cameraX = archerX - archerAnchorOffset(); cameraZoom = 1.0; currentTarget = null;
